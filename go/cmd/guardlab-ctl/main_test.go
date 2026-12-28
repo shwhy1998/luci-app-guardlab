@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"guardlab/internal/nft"
 )
 
 func TestRenderConfig(t *testing.T) {
@@ -64,5 +66,47 @@ func TestStopRules(t *testing.T) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("expected removed counts: %v", err)
 		}
+	}
+}
+
+func TestApplyPlanOrderAndCleanup(t *testing.T) {
+	plan := nft.ApplyPlan{
+		CheckScript:   "CHECK",
+		SetupScript:   "SETUP",
+		ElementChunks: []string{"CHUNK1", "CHUNK2"},
+		ChainsScript:  "CHAINS",
+	}
+
+	var calls []string
+	err := applyPlan(plan, true, func(check bool, script string) error {
+		prefix := "apply:"
+		if check {
+			prefix = "check:"
+		}
+		calls = append(calls, prefix+script)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("happy path failed: %v", err)
+	}
+	want := []string{"check:CHECK", "apply:SETUP", "apply:CHUNK1", "apply:CHUNK2", "apply:CHAINS"}
+	if strings.Join(calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected call order: got %v, want %v", calls, want)
+	}
+
+	// Failure in batch 2 must trigger cleanup delete table
+	calls = nil
+	err = applyPlan(plan, true, func(check bool, script string) error {
+		calls = append(calls, script)
+		if script == "CHUNK2" {
+			return fmt.Errorf("oom")
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "batch 2/2") {
+		t.Fatalf("expected batch 2 error, got %v", err)
+	}
+	if len(calls) == 0 || !strings.Contains(calls[len(calls)-1], "delete table inet guardlab") {
+		t.Fatalf("expected cleanup delete on chunk failure, calls=%v", calls)
 	}
 }

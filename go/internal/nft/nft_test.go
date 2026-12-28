@@ -65,3 +65,47 @@ func TestRenderRejectsBadIface(t *testing.T) {
 		t.Fatalf("expected error for invalid interface name")
 	}
 }
+
+func TestRenderPlanChunkingAndOrder(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+	cfg.GeoIPMode = "allow"
+
+	plan, err := RenderPlan(RenderInput{
+		Config:    cfg,
+		WanIfaces: []string{"pppoe-wan"},
+		FeedV4: []netip.Prefix{
+			netip.MustParsePrefix("198.51.100.0/24"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("192.0.2.0/24"),
+		},
+		GeoV4: []netip.Prefix{
+			netip.MustParsePrefix("114.114.114.0/24"),
+		},
+		DynamicV4: []DynamicEntry{
+			{IP: "198.51.100.9", Family: "ipv4", ExpiresSec: 1200},
+		},
+	}, 2)
+	if err != nil {
+		t.Fatalf("RenderPlan failed: %v", err)
+	}
+	if strings.Contains(plan.CheckScript, "198.51.100.0/24") {
+		t.Errorf("CheckScript must not embed bulky interval elements")
+	}
+	if strings.Contains(plan.SetupScript, "chain wan_inbound") {
+		t.Errorf("SetupScript must not attach chains before sets are populated")
+	}
+	if !strings.Contains(plan.ChainsScript, "chain wan_inbound") || !strings.Contains(plan.ChainsScript, "chain raw_prerouting") {
+		t.Errorf("ChainsScript missing expected chains")
+	}
+	// Expect 2 chunks for FeedV4 (3 elems / chunkSize 2) + 1 chunk for GeoV4 + 1 chunk for DynamicV4 = 4 chunks
+	if len(plan.ElementChunks) != 4 {
+		t.Fatalf("expected 4 element chunks, got %d: %#v", len(plan.ElementChunks), plan.ElementChunks)
+	}
+	if !strings.Contains(plan.ElementChunks[0], "add element inet guardlab feed_v4") ||
+		!strings.Contains(plan.ElementChunks[1], "192.0.2.0/24") ||
+		!strings.Contains(plan.ElementChunks[2], "add element inet guardlab geo_v4") ||
+		!strings.Contains(plan.ElementChunks[3], "198.51.100.9 timeout 1200s") {
+		t.Errorf("unexpected chunk contents: %#v", plan.ElementChunks)
+	}
+}

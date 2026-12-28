@@ -22,7 +22,7 @@ import (
 	"guardlab/internal/nft"
 )
 
-const appVersion = "0.1.2"
+const appVersion = "0.1.3"
 
 var (
 	uciPath   = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")
@@ -238,7 +238,7 @@ func cmdRender(apply bool) {
 		}
 	}
 
-	rules, err := nft.Render(nft.RenderInput{
+	plan, err := nft.RenderPlan(nft.RenderInput{
 		Config:    cfg,
 		WanIfaces: ifaces,
 		AllowV4:   allowV4,
@@ -251,28 +251,24 @@ func cmdRender(apply bool) {
 		GeoV6:     geoV6,
 		DynamicV4: dyn4,
 		DynamicV6: dyn6,
-	})
+	}, nft.DefaultSetChunkSize)
 	if err != nil {
 		printErr("render failed: " + err.Error())
 		os.Exit(1)
 	}
 
 	rulesPath := filepath.Join(runDir, "rules.nft")
-	if err := feeds.WriteAtomic(rulesPath, []byte(rules)); err != nil {
+	if err := feeds.WriteAtomic(rulesPath, []byte(plan.CheckScript)); err != nil {
 		printErr("write rules.nft failed: " + err.Error())
 		os.Exit(1)
 	}
 
-	if out, err := exec.Command("nft", "-c", "-f", rulesPath).CombinedOutput(); err != nil {
-		printErr("nft check failed: " + strings.TrimSpace(string(out)))
+	if err := applyPlan(plan, apply, runNFT); err != nil {
+		printErr(err.Error())
 		os.Exit(1)
 	}
 
 	if apply {
-		if out, err := exec.Command("nft", "-f", rulesPath).CombinedOutput(); err != nil {
-			printErr("nft apply failed: " + strings.TrimSpace(string(out)))
-			os.Exit(1)
-		}
 		if b, err := json.Marshal(map[string]int{
 			"feed_v4": len(feedV4),
 			"feed_v6": len(feedV6),
@@ -295,6 +291,49 @@ func cmdRender(apply bool) {
 		"geo_v4":      len(geoV4),
 		"geo_v6":      len(geoV6),
 	})
+}
+
+func runNFT(check bool, script string) error {
+	args := []string{"-f", "-"}
+	if check {
+		args = []string{"-c", "-f", "-"}
+	}
+	cmd := exec.Command("nft", args...)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			return err
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
+}
+
+func applyPlan(plan nft.ApplyPlan, apply bool, execNFT func(check bool, script string) error) error {
+	if err := execNFT(true, plan.CheckScript); err != nil {
+		return fmt.Errorf("nft check failed: %w", err)
+	}
+	if !apply {
+		return nil
+	}
+	if err := execNFT(false, plan.SetupScript); err != nil {
+		return fmt.Errorf("nft apply setup failed: %w", err)
+	}
+	cleanup := func() {
+		_ = execNFT(false, "table inet guardlab\ndelete table inet guardlab\n")
+	}
+	for i, chunk := range plan.ElementChunks {
+		if err := execNFT(false, chunk); err != nil {
+			cleanup()
+			return fmt.Errorf("nft apply batch %d/%d failed: %w", i+1, len(plan.ElementChunks), err)
+		}
+	}
+	if err := execNFT(false, plan.ChainsScript); err != nil {
+		cleanup()
+		return fmt.Errorf("nft apply chains failed: %w", err)
+	}
+	return nil
 }
 
 func cmdStop() {
