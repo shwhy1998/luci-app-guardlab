@@ -153,15 +153,20 @@ const methods = {
 			}
 			if (!exists) {
 				push(list, ip);
-				c.set('guardlab', 'main', 'blocklist', list);
-				c.commit('guardlab');
+				if (!c.set('guardlab', 'main', 'blocklist', list))
+					return { ok: false, error: '无法写入永久黑名单配置' };
+				if (!c.commit('guardlab'))
+					return { ok: false, error: '永久黑名单配置提交失败' };
 			}
-			runJSON(`${CTL} unban ${shellQuote(ip)}`);
-			if (c.get('guardlab', 'main', 'enabled') == '1') {
-				let applyRes = runJSON(`${CTL} apply`);
-				return { ok: !!(applyRes && applyRes.ok), ip: ip, apply: applyRes };
-			}
-			return { ok: true, ip: ip };
+			if (c.get('guardlab', 'main', 'enabled') != '1')
+				return { ok: true, ip: ip, warning: '永久黑名单已保存，GuardLab 未启用，未应用规则。' };
+			let applyRes = runJSON(`${CTL} apply`);
+			if (!applyRes || !applyRes.ok || !applyRes.applied)
+				return { ok: false, ip: ip, apply: applyRes, error: '永久黑名单已保存，但规则应用失败，未主动解除临时封禁' };
+			let unbanRes = runJSON(`${CTL} unban ${shellQuote(ip)}`);
+			if (!unbanRes || !unbanRes.ok)
+				return { ok: true, ip: ip, apply: applyRes, warning: '永久黑名单已应用，但未能确认临时封禁已清除。' };
+			return { ok: true, ip: ip, apply: applyRes };
 		}
 	}
 };

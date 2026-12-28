@@ -75,6 +75,17 @@ function fmtNum(n) {
 	return Number(n || 0).toLocaleString('en-US');
 }
 
+function syncSummary(report) {
+	var sources = report && Array.isArray(report.sources) ? report.sources : [];
+	var cached = sources.filter(function(s) { return s.cached; }).length;
+	var failed = sources.filter(function(s) { return !s.ok && !s.cached; }).length;
+	var parts = [];
+	if (failed) parts.push(failed + ' 个源同步失败且无可用缓存');
+	if (cached) parts.push(cached + ' 个源更新失败，已使用旧缓存');
+	if (!parts.length) parts.push(report && report.ok ? '同步成功' : '同步失败');
+	return { text: parts.join('，'), warning: cached > 0 };
+}
+
 function fmtTimeout(sec) {
 	sec = Number(sec || 0);
 	if (sec <= 0) return '-';
@@ -123,7 +134,12 @@ return view.extend({
 		return this.handleSave(ev).then(function() {
 			return ui.changes.apply(mode == '0');
 		}).then(function() {
-			return callServiceAction('reload').catch(function() { return {}; });
+			return callServiceAction('reload').then(function(res) {
+				if (!res || !res.ok)
+					ui.addNotification(null, E('p', '配置已保存，但 GuardLab 重载失败，请检查服务状态。'), 'danger');
+			}, function() {
+				ui.addNotification(null, E('p', '配置已保存，但无法确认 GuardLab 重载结果，请检查服务状态。'), 'danger');
+			});
 		}).then(function() {
 			if (self._refresh) return self._refresh();
 		});
@@ -166,12 +182,16 @@ return view.extend({
 				reloadBtn.disabled = true;
 				syncBtn.textContent = '同步中…';
 				callSyncAndApply().then(function(res) {
-					if (res && res.ok)
-						ui.addNotification(null, E('p', '订阅同步并已重新应用规则。'), 'info');
-					else
-						ui.addNotification(null, E('p', '同步失败：' + ((res && res.error) || '未知错误')), 'danger');
-				}).catch(function(err) {
-					ui.addNotification(null, E('p', '同步异常：' + String(err)), 'danger');
+					var summary = syncSummary(res && res.sync);
+					var message = summary.text;
+					if (res && res.apply === null)
+						message += '。GuardLab 已停用，未应用规则';
+					else if (res && res.apply)
+						message += res.apply.ok ? '。规则已应用' : '。规则应用失败';
+					ui.addNotification(null, E('p', message + '。'),
+						!res || !res.ok ? 'danger' : summary.warning ? 'warning' : 'info');
+				}).catch(function() {
+					ui.addNotification(null, E('p', '未能获取同步结果，请检查上次同步记录和服务状态。'), 'danger');
 				}).finally(function() {
 					busy = false;
 					syncBtn.disabled = false;
@@ -231,11 +251,11 @@ return view.extend({
 
 			var syncText = '尚未同步';
 			if (st.last_sync && st.last_sync.time) {
-				syncText = st.last_sync.time + (st.last_sync.ok ? '（成功）' : '（部分源失败，已保留缓存）');
+				syncText = st.last_sync.time + '（' + syncSummary(st.last_sync).text + '）';
 			}
 
 			var rows = [
-				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.1')) ]),
+				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.2')) ]),
 				kvRow('监控接口', E('span', { style: MONO_STYLE }, ifaces)),
 				kvRow('规则规模', ruleParts.join(' · ')),
 				kvRow('累计拦截', fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) + '）· 动态封禁 ' + (st.dynamic_count || 0) + ' 个 IP'),
@@ -297,7 +317,9 @@ return view.extend({
 						unbanBtn.disabled = true;
 						permBtn.disabled = true;
 						callBanPermanent(item.ip).then(function(res) {
-							if (res && res.ok)
+							if (res && res.ok && res.warning)
+								ui.addNotification(null, E('p', res.warning), 'warning');
+							else if (res && res.ok)
 								ui.addNotification(null, E('p', '已将 ' + item.ip + ' 加入永久黑名单'), 'info');
 							else
 								ui.addNotification(null, E('p', '拉黑失败：' + ((res && res.error) || '未知错误')), 'danger');
@@ -493,7 +515,7 @@ return view.extend({
 		o.retain = true;
 		o.placeholder = 'CN';
 
-		o = ps.option(form.Flag, 'antiscan_enabled', '内核级动态防扫描', '高频探测未开放端口时自动临时拉黑。');
+		o = ps.option(form.Flag, 'antiscan_enabled', '内核级动态防扫描', '同一来源的非豁免 WAN 入站新建流量超过阈值时，自动临时封禁该来源。');
 		o.default = '1';
 		o.rmempty = false;
 

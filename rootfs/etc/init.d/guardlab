@@ -10,8 +10,7 @@ CRON_TAG="# guardlab-auto-update"
 FEED_DIR="/etc/guardlab/feeds"
 
 sync_cron() {
-	local enabled auto_update hour tmp
-	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
+	local enabled="$1" auto_update hour tmp
 	auto_update="$(uci -q get guardlab.main.auto_update || echo 1)"
 	hour="$(uci -q get guardlab.main.update_hour || echo 4)"
 	case "$hour" in
@@ -36,24 +35,37 @@ sync_cron() {
 	fi
 }
 
+# rc.common continues after start_service/stop_service and can mask a
+# nonzero return. Exit explicitly so the caller sees the control error.
+run_ctl() {
+	local result
+	result="$("$CTL_BIN" "$1" 2>&1)" || {
+		echo "$result" >&2
+		exit 1
+	}
+}
+
 start_service() {
 	local enabled
-	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
-	sync_cron
+	enabled="$(uci -q get guardlab.main.enabled)" || {
+		echo "Failed to read guardlab.main.enabled" >&2
+		exit 1
+	}
+	sync_cron "$enabled"
 	if [ "$enabled" != "1" ]; then
-		"$CTL_BIN" stop >/dev/null 2>&1 || true
-		return 0
+		stop_service
+		return
 	fi
 	mkdir -p "$FEED_DIR" /var/run/guardlab
 	# If feed cache is empty on first start, attempt a quick initial sync (non-fatal)
 	if [ -z "$(ls -A "$FEED_DIR" 2>/dev/null)" ]; then
 		"$CTL_BIN" sync >/dev/null 2>&1 || true
 	fi
-	"$CTL_BIN" apply >/dev/null 2>&1
+	run_ctl apply
 }
 
 stop_service() {
-	"$CTL_BIN" stop >/dev/null 2>&1 || true
+	run_ctl stop
 }
 
 reload_service() {

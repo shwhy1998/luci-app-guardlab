@@ -2,7 +2,7 @@
 set -eu
 
 PKG_NAME="luci-app-guardlab"
-PKG_VERSION="${PKG_VERSION:-0.1.1}"
+PKG_VERSION="${PKG_VERSION:-0.1.2}"
 PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_ARCH="${PKG_ARCH:-x86_64}"
 PKG_DESC="Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall"
