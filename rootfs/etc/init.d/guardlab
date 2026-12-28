@@ -1,0 +1,65 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+CTL_BIN="/usr/bin/guardlab-ctl"
+CRON_FILE="/etc/crontabs/root"
+CRON_TAG="# guardlab-auto-update"
+FEED_DIR="/etc/guardlab/feeds"
+
+sync_cron() {
+	local enabled auto_update hour tmp
+	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
+	auto_update="$(uci -q get guardlab.main.auto_update || echo 1)"
+	hour="$(uci -q get guardlab.main.update_hour || echo 4)"
+	case "$hour" in
+		''|*[!0-9]*) hour=4 ;;
+	esac
+	[ "$hour" -gt 23 ] && hour=4
+
+	mkdir -p /etc/crontabs
+	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
+
+	tmp="/tmp/guardlab.cron.$$"
+	grep -vF "$CRON_TAG" "$CRON_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
+	if [ "$enabled" = "1" ] && [ "$auto_update" = "1" ]; then
+		printf '15 %s * * * %s sync >/dev/null 2>&1 && %s apply >/dev/null 2>&1 %s\n' \
+			"$hour" "$CTL_BIN" "$CTL_BIN" "$CRON_TAG" >> "$tmp"
+	fi
+	if ! cmp -s "$tmp" "$CRON_FILE" 2>/dev/null; then
+		mv -f "$tmp" "$CRON_FILE"
+		/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+	else
+		rm -f "$tmp"
+	fi
+}
+
+start_service() {
+	local enabled
+	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
+	sync_cron
+	if [ "$enabled" != "1" ]; then
+		"$CTL_BIN" stop >/dev/null 2>&1 || true
+		return 0
+	fi
+	mkdir -p "$FEED_DIR" /var/run/guardlab
+	# If feed cache is empty on first start, attempt a quick initial sync (non-fatal)
+	if [ -z "$(ls -A "$FEED_DIR" 2>/dev/null)" ]; then
+		"$CTL_BIN" sync >/dev/null 2>&1 || true
+	fi
+	"$CTL_BIN" apply >/dev/null 2>&1
+}
+
+stop_service() {
+	"$CTL_BIN" stop >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	start_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger "guardlab"
+}

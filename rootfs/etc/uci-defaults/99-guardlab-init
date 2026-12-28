@@ -1,0 +1,4 @@
+#!/bin/sh
+mkdir -p /etc/guardlab/feeds /var/run/guardlab
+[ -x /etc/init.d/guardlab ] && /etc/init.d/guardlab enable >/dev/null 2>&1 || true
+exit 0

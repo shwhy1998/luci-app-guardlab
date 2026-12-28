@@ -1,0 +1,146 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { popen } from 'fs';
+import { cursor } from 'uci';
+
+const CTL = getenv('GUARDLAB_CTL_BIN') || '/usr/bin/guardlab-ctl';
+const INIT = getenv('GUARDLAB_INIT_SCRIPT') || '/etc/init.d/guardlab';
+
+function isSafeIP(s) {
+	if (type(s) != 'string' || length(s) < 2 || length(s) > 64)
+		return false;
+	return match(s, /^[0-9a-fA-F:.\/]+$/) != null;
+}
+
+function shellQuote(s) {
+	return "'" + replace(s, "'", "'\\''") + "'";
+}
+
+function runJSON(cmd) {
+	let p = popen(cmd + ' 2>/dev/null', 'r');
+	if (!p)
+		return { ok: false, error: 'popen failed' };
+	let out = p.read('all') || '';
+	p.close();
+	try {
+		return json(out);
+	} catch (e) {
+		return { ok: false, error: trim(out) || 'invalid json output' };
+	}
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return runJSON(`${CTL} status`);
+		}
+	},
+
+	detect_wan: {
+		call: function() {
+			return runJSON(`${CTL} detect-wan`);
+		}
+	},
+
+	dynamic_list: {
+		call: function() {
+			return runJSON(`${CTL} dynamic-list`);
+		}
+	},
+
+	logs: {
+		args: { limit: 80 },
+		call: function(req) {
+			let lim = int(req.args?.limit || 80);
+			if (lim < 1) lim = 1;
+			if (lim > 500) lim = 500;
+			return runJSON(`${CTL} logs ${lim}`);
+		}
+	},
+
+	sync_and_apply: {
+		call: function() {
+			let syncRes = runJSON(`${CTL} sync`);
+			let c = cursor();
+			let enabled = c.get('guardlab', 'main', 'enabled');
+			let applyRes = null;
+			if (enabled == '1') {
+				applyRes = runJSON(`${CTL} apply`);
+			}
+			return {
+				ok: !!(syncRes && syncRes.ok) && (enabled != '1' || !!(applyRes && applyRes.ok)),
+				sync: syncRes,
+				apply: applyRes
+			};
+		}
+	},
+
+	service_action: {
+		args: { action: '' },
+		call: function(req) {
+			let act = req.args?.action || '';
+			if (act != 'start' && act != 'stop' && act != 'restart' && act != 'reload')
+				return { ok: false, error: 'invalid action' };
+			let p = popen(`${INIT} ${act} 2>&1`, 'r');
+			if (!p)
+				return { ok: false, error: 'failed to run init script' };
+			let out = p.read('all') || '';
+			let rc = p.close();
+			return { ok: rc == 0, output: trim(out) };
+		}
+	},
+
+	unban: {
+		args: { ip: '' },
+		call: function(req) {
+			let ip = trim(req.args?.ip || '');
+			if (!isSafeIP(ip))
+				return { ok: false, error: 'invalid ip' };
+			return runJSON(`${CTL} unban ${shellQuote(ip)}`);
+		}
+	},
+
+	ban: {
+		args: { ip: '', timeout: 3600 },
+		call: function(req) {
+			let ip = trim(req.args?.ip || '');
+			let t = int(req.args?.timeout || 3600);
+			if (!isSafeIP(ip))
+				return { ok: false, error: 'invalid ip' };
+			if (t < 60) t = 60;
+			if (t > 604800) t = 604800;
+			return runJSON(`${CTL} ban ${shellQuote(ip)} ${t}`);
+		}
+	},
+
+	ban_permanent: {
+		args: { ip: '' },
+		call: function(req) {
+			let ip = trim(req.args?.ip || '');
+			if (!isSafeIP(ip))
+				return { ok: false, error: 'invalid ip' };
+			let c = cursor();
+			let list = c.get('guardlab', 'main', 'blocklist') || [];
+			if (type(list) != 'array')
+				list = [ list ];
+			let exists = false;
+			for (let item in list) {
+				if (item == ip) {
+					exists = true;
+					break;
+				}
+			}
+			if (!exists) {
+				push(list, ip);
+				c.set('guardlab', 'main', 'blocklist', list);
+				c.commit('guardlab');
+			}
+			runJSON(`${CTL} unban ${shellQuote(ip)}`);
+			let applyRes = runJSON(`${CTL} apply`);
+			return { ok: !!(applyRes && applyRes.ok), ip: ip, apply: applyRes };
+		}
+	}
+};
+
+return { 'luci.guardlab': methods };

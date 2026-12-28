@@ -1,0 +1,290 @@
+package feeds
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"guardlab/internal/cidr"
+)
+
+type FeedDef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+func BuiltinFeeds() []FeedDef {
+	return []FeedDef{
+		{
+			ID:   "firehol_level1",
+			Name: "FireHOL Level 1",
+			URL:  "https://" + "raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
+		},
+		{
+			ID:   "spamhaus_drop",
+			Name: "Spamhaus DROP (IPv4)",
+			URL:  "https://" + "www.spamhaus.org/drop/drop.txt",
+		},
+		{
+			ID:   "spamhaus_dropv6",
+			Name: "Spamhaus DROPv6 (IPv6)",
+			URL:  "https://" + "www.spamhaus.org/drop/dropv6.txt",
+		},
+		{
+			ID:   "cinsscore",
+			Name: "CINSscore Badguys",
+			URL:  "https://" + "cinsscore.com/list/ci-badguys.txt",
+		},
+		{
+			ID:   "blocklist_de",
+			Name: "Blocklist.de All",
+			URL:  "https://" + "lists.blocklist.de/lists/all.txt",
+		},
+	}
+}
+
+func BuiltinMap() map[string]FeedDef {
+	m := make(map[string]FeedDef)
+	for _, f := range BuiltinFeeds() {
+		m[f.ID] = f
+	}
+	return m
+}
+
+func GeoIPURLs(cc string) (v4URL string, v6URL string) {
+	low := strings.ToLower(strings.TrimSpace(cc))
+	base := "https://" + "www.ipdeny.com/ipblocks/data/aggregated/"
+	return base + low + "-aggregated.zone", "https://" + "www.ipdeny.com/ipv6/ipaddresses/aggregated/" + low + "-aggregated.zone"
+}
+
+type SourceResult struct {
+	ID       string `json:"id"`
+	OK       bool   `json:"ok"`
+	Cached   bool   `json:"cached"`
+	V4Count  int    `json:"v4_count"`
+	V6Count  int    `json:"v6_count"`
+	Error    string `json:"error,omitempty"`
+}
+
+type SyncReport struct {
+	OK          bool           `json:"ok"`
+	Time        string         `json:"time"`
+	ProxyUsed   bool           `json:"proxy_used"`
+	Sources     []SourceResult `json:"sources"`
+	FeedV4Total int            `json:"feed_v4_total"`
+	FeedV6Total int            `json:"feed_v6_total"`
+	GeoV4Total  int            `json:"geo_v4_total"`
+	GeoV6Total  int            `json:"geo_v6_total"`
+}
+
+func NewHTTPClient(proxyAddr string, timeout time.Duration) (*http.Client, bool) {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 8 * time.Second,
+	}
+	usedProxy := false
+	if proxyAddr != "" {
+		conn, err := net.DialTimeout("tcp", proxyAddr, 300*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			if u, err := url.Parse("http://" + proxyAddr); err == nil {
+				tr.Proxy = http.ProxyURL(u)
+				usedProxy = true
+			}
+		}
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}, usedProxy
+}
+
+func FetchWithFallback(ctx context.Context, rawURL string, proxyAddr string) ([]byte, bool, error) {
+	client, usedProxy := NewHTTPClient(proxyAddr, 20*time.Second)
+	data, err := doFetch(ctx, client, rawURL)
+	if err == nil {
+		return data, usedProxy, nil
+	}
+	if usedProxy {
+		directClient, _ := NewHTTPClient("", 20*time.Second)
+		if data2, err2 := doFetch(ctx, directClient, rawURL); err2 == nil {
+			return data2, false, nil
+		}
+	}
+	return nil, usedProxy, err
+}
+
+func doFetch(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "luci-app-guardlab/0.1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	// Cap single feed download at 16 MiB
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("empty response")
+	}
+	return data, nil
+}
+
+func WriteAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func CacheFile(cacheDir, id string) string {
+	safe := strings.NewReplacer("/", "_", ":", "_", "?", "_", "&", "_", "=", "_").Replace(id)
+	return filepath.Join(cacheDir, safe+".txt")
+}
+
+// SyncAll downloads requested feeds and GeoIP country zones into cacheDir, preserving
+// existing cached files if a remote source fails.
+func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string) SyncReport {
+	rep := SyncReport{
+		OK:   true,
+		Time: time.Now().Format("2006-01-02 15:04:05"),
+	}
+	builtins := BuiltinMap()
+
+	fetchOne := func(id, rawURL string) SourceResult {
+		res := SourceResult{ID: id}
+		dst := CacheFile(cacheDir, id)
+		data, usedProxy, err := FetchWithFallback(ctx, rawURL, proxyAddr)
+		if usedProxy {
+			rep.ProxyUsed = true
+		}
+		if err == nil {
+			v4, v6, _ := cidr.ParseLines(bytes.NewReader(data), true)
+			if len(v4)+len(v6) == 0 {
+				err = fmt.Errorf("no valid CIDRs parsed")
+			} else if werr := WriteAtomic(dst, data); werr != nil {
+				err = werr
+			} else {
+				res.OK = true
+				res.V4Count = len(v4)
+				res.V6Count = len(v6)
+				return res
+			}
+		}
+		res.Error = err.Error()
+		// Fallback to cached file if available
+		if cachedData, cerr := os.ReadFile(dst); cerr == nil {
+			v4, v6, _ := cidr.ParseLines(bytes.NewReader(cachedData), true)
+			if len(v4)+len(v6) > 0 {
+				res.Cached = true
+				res.V4Count = len(v4)
+				res.V6Count = len(v6)
+				return res
+			}
+		}
+		rep.OK = false
+		return res
+	}
+
+	for _, id := range feedIDs {
+		def, ok := builtins[id]
+		if !ok {
+			continue
+		}
+		rep.Sources = append(rep.Sources, fetchOne("feed_"+id, def.URL))
+	}
+	for i, u := range customURLs {
+		u = strings.TrimSpace(u)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			continue
+		}
+		rep.Sources = append(rep.Sources, fetchOne(fmt.Sprintf("custom_%d", i+1), u))
+	}
+	if geoMode == "allow" || geoMode == "block" {
+		for _, cc := range countries {
+			if len(cc) != 2 {
+				continue
+			}
+			v4u, v6u := GeoIPURLs(cc)
+			rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+strings.ToLower(cc), v4u))
+			rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+strings.ToLower(cc), v6u))
+		}
+	}
+
+	fv4, fv6 := LoadMergedFeeds(cacheDir, feedIDs, customURLs)
+	rep.FeedV4Total = len(fv4)
+	rep.FeedV6Total = len(fv6)
+	if geoMode == "allow" || geoMode == "block" {
+		gv4, gv6 := LoadMergedGeoIP(cacheDir, countries)
+		rep.GeoV4Total = len(gv4)
+		rep.GeoV6Total = len(gv6)
+	}
+
+	if b, err := json.MarshalIndent(rep, "", "  "); err == nil {
+		_ = WriteAtomic(filepath.Join(filepath.Dir(cacheDir), "last_sync.json"), b)
+	}
+	return rep
+}
+
+func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	var raw4, raw6 []netip.Prefix
+	load := func(id string) {
+		data, err := os.ReadFile(CacheFile(cacheDir, id))
+		if err != nil {
+			return
+		}
+		a4, a6, _ := cidr.ParseLines(bytes.NewReader(data), true)
+		raw4 = append(raw4, a4...)
+		raw6 = append(raw6, a6...)
+	}
+	for _, id := range feedIDs {
+		load("feed_" + id)
+	}
+	for i := range customURLs {
+		load(fmt.Sprintf("custom_%d", i+1))
+	}
+	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
+}
+
+func LoadMergedGeoIP(cacheDir string, countries []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	var raw4, raw6 []netip.Prefix
+	for _, cc := range countries {
+		low := strings.ToLower(strings.TrimSpace(cc))
+		if len(low) != 2 {
+			continue
+		}
+		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v4_"+low)); err == nil {
+			a4, _, _ := cidr.ParseLines(bytes.NewReader(data), true)
+			raw4 = append(raw4, a4...)
+		}
+		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v6_"+low)); err == nil {
+			_, a6, _ := cidr.ParseLines(bytes.NewReader(data), true)
+			raw6 = append(raw6, a6...)
+		}
+	}
+	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
+}

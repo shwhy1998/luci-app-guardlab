@@ -1,0 +1,275 @@
+//go:build ignore
+
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+var execPaths = map[string]bool{
+	"etc/init.d/guardlab":             true,
+	"etc/uci-defaults/99-guardlab-init": true,
+	"usr/bin/guardlab-ctl":            true,
+}
+
+func main() {
+	var (
+		stageDir = flag.String("stage", "", "staged rootfs directory")
+		outPath  = flag.String("out", "", "output .apk path")
+		pkgName  = flag.String("name", "luci-app-guardlab", "package name")
+		pkgVer   = flag.String("version", "0.1.0-r1", "package version")
+		pkgArch  = flag.String("arch", "x86_64", "package architecture")
+		pkgDesc  = flag.String("desc", "Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall", "package description")
+		pkgLic   = flag.String("license", "MIT", "package license")
+		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle", "space-separated dependencies")
+	)
+	flag.Parse()
+
+	if *stageDir == "" || *outPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: mkapk.go -stage <dir> -out <file.apk>")
+		os.Exit(2)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	dataGzip, installedSize, fileCount, err := buildDataTarGz(*stageDir, now)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build data.tar.gz: %v\n", err)
+		os.Exit(1)
+	}
+
+	dataSum := sha256.Sum256(dataGzip)
+	dataHash := hex.EncodeToString(dataSum[:])
+
+	var pkgInfo strings.Builder
+	fmt.Fprintf(&pkgInfo, "pkgname = %s\n", *pkgName)
+	fmt.Fprintf(&pkgInfo, "pkgver = %s\n", *pkgVer)
+	fmt.Fprintf(&pkgInfo, "pkgdesc = %s\n", *pkgDesc)
+	fmt.Fprintf(&pkgInfo, "builddate = %d\n", now.Unix())
+	fmt.Fprintf(&pkgInfo, "packager = GuardLab\n")
+	fmt.Fprintf(&pkgInfo, "size = %d\n", installedSize)
+	fmt.Fprintf(&pkgInfo, "arch = %s\n", *pkgArch)
+	fmt.Fprintf(&pkgInfo, "license = %s\n", *pkgLic)
+	for _, dep := range strings.Fields(*depends) {
+		fmt.Fprintf(&pkgInfo, "depend = %s\n", dep)
+	}
+	fmt.Fprintf(&pkgInfo, "datahash = %s\n", dataHash)
+
+	postInstall := strings.Join([]string{
+		"#!/bin/sh",
+		"mkdir -p /etc/guardlab/feeds /var/run/guardlab",
+		"if [ -x /etc/uci-defaults/99-guardlab-init ]; then",
+		"\t/etc/uci-defaults/99-guardlab-init && rm -f /etc/uci-defaults/99-guardlab-init",
+		"fi",
+		"rm -f /tmp/luci-indexcache*",
+		"rm -rf /tmp/luci-modulecache/",
+		"/etc/init.d/rpcd restart >/dev/null 2>&1 || true",
+		"if [ \"$(uci -q get guardlab.main.enabled)\" = \"1\" ] && [ -x /etc/init.d/guardlab ]; then",
+		"\t/etc/init.d/guardlab restart >/dev/null 2>&1 || true",
+		"fi",
+		"exit 0",
+		"",
+	}, "\n")
+
+	preDeinstall := strings.Join([]string{
+		"#!/bin/sh",
+		"if [ -x /etc/init.d/guardlab ]; then",
+		"\t/etc/init.d/guardlab stop >/dev/null 2>&1 || true",
+		"\t/etc/init.d/guardlab disable >/dev/null 2>&1 || true",
+		"fi",
+		"if [ -f /etc/crontabs/root ] && grep -qF '# guardlab-auto-update' /etc/crontabs/root 2>/dev/null; then",
+		"\tgrep -vF '# guardlab-auto-update' /etc/crontabs/root > /tmp/guardlab.cron.rm.$$ 2>/dev/null || : > /tmp/guardlab.cron.rm.$$",
+		"\tmv -f /tmp/guardlab.cron.rm.$$ /etc/crontabs/root && /etc/init.d/cron reload >/dev/null 2>&1 || true",
+		"fi",
+		"exit 0",
+		"",
+	}, "\n")
+
+	postDeinstall := strings.Join([]string{
+		"#!/bin/sh",
+		"rm -f /tmp/luci-indexcache*",
+		"rm -rf /tmp/luci-modulecache/",
+		"/etc/init.d/rpcd restart >/dev/null 2>&1 || true",
+		"exit 0",
+		"",
+	}, "\n")
+
+	ctrlEntries := []struct {
+		name string
+		mode int64
+		body string
+	}{
+		{".PKGINFO", 0o644, pkgInfo.String()},
+		{".post-install", 0o755, postInstall},
+		{".post-upgrade", 0o755, postInstall},
+		{".pre-deinstall", 0o755, preDeinstall},
+		{".post-deinstall", 0o755, postDeinstall},
+	}
+
+	ctrlGzip, err := buildControlTarGz(ctrlEntries, now)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build control.tar.gz: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir out: %v\n", err)
+		os.Exit(1)
+	}
+	var apkBuf bytes.Buffer
+	apkBuf.Write(ctrlGzip)
+	apkBuf.Write(dataGzip)
+	if err := os.WriteFile(*outPath, apkBuf.Bytes(), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write apk: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Built %s (%d files, %d bytes installed, %d bytes apk)\n", *outPath, fileCount, installedSize, apkBuf.Len())
+}
+
+func buildControlTarGz(entries []struct {
+	name string
+	mode int64
+	body string
+}, now time.Time) ([]byte, error) {
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     e.mode,
+			Size:     int64(len(e.body)),
+			ModTime:  now,
+			Typeflag: tar.TypeReg,
+			Uname:    "root",
+			Gname:    "root",
+			Format:   tar.FormatPAX,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	// Strip trailing 1024-byte EOF zero blocks for APK v2 concatenated stream compatibility
+	tarBytes := raw.Bytes()
+	if len(tarBytes) >= 1024 {
+		tarBytes = tarBytes[:len(tarBytes)-1024]
+	}
+	var gz bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gw.Write(tarBytes); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return gz.Bytes(), nil
+}
+
+func buildDataTarGz(stageDir string, now time.Time) ([]byte, int64, int, error) {
+	var paths []string
+	err := filepath.WalkDir(stageDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(stageDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		paths = append(paths, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	sort.Strings(paths)
+
+	var gz bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	tw := tar.NewWriter(gw)
+	var totalSize int64
+	var fileCount int
+
+	for _, rel := range paths {
+		full := filepath.Join(stageDir, rel)
+		info, err := os.Stat(full)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		tarName := filepath.ToSlash(rel)
+		if info.IsDir() {
+			hdr := &tar.Header{
+				Name:     tarName + "/",
+				Mode:     0o755,
+				ModTime:  now,
+				Typeflag: tar.TypeDir,
+				Uname:    "root",
+				Gname:    "root",
+				Format:   tar.FormatPAX,
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				return nil, 0, 0, err
+			}
+			continue
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		mode := int64(0o644)
+		if execPaths[tarName] {
+			mode = 0o755
+		}
+		sum := sha1.Sum(data)
+		hdr := &tar.Header{
+			Name:     tarName,
+			Mode:     mode,
+			Size:     int64(len(data)),
+			ModTime:  now,
+			Typeflag: tar.TypeReg,
+			Uname:    "root",
+			Gname:    "root",
+			Format:   tar.FormatPAX,
+			PAXRecords: map[string]string{
+				"APK-TOOLS.checksum.SHA1": hex.EncodeToString(sum[:]),
+			},
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, 0, 0, err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, 0, 0, err
+		}
+		totalSize += int64(len(data))
+		fileCount++
+	}
+	if err := tw.Close(); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, 0, 0, err
+	}
+	return gz.Bytes(), totalSize, fileCount, nil
+}

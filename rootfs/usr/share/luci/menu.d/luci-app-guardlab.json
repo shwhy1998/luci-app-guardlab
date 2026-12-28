@@ -1,0 +1,13 @@
+{
+	"admin/services/guardlab": {
+		"title": "GuardLab",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "guardlab/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-guardlab" ]
+		}
+	}
+}

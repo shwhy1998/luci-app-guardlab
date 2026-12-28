@@ -1,0 +1,112 @@
+name: Build and Release APK
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+
+      - name: Run Go tests and vet
+        working-directory: go
+        run: |
+          go test -v ./...
+          go vet ./...
+
+      - name: Run offline syntax checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./scripts/mkapk.go
+          sh -n rootfs/etc/init.d/guardlab
+          sh -n rootfs/etc/uci-defaults/99-guardlab-init
+          sh -n scripts/build-apk.sh
+          node --check rootfs/www/luci-static/resources/view/guardlab/main.js
+          python3 -m json.tool rootfs/usr/share/luci/menu.d/luci-app-guardlab.json >/dev/null
+          python3 -m json.tool rootfs/usr/share/rpcd/acl.d/luci-app-guardlab.json >/dev/null
+
+      - name: Resolve version and channel
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VER="$(sed -n 's/.*appVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' go/cmd/guardlab-ctl/main.go | head -n1)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BRANCH="${GITHUB_REF_NAME}"
+          if [ "$BRANCH" = "main" ]; then
+            TAG="v${BASE_VER}"
+            PKG_VER="${BASE_VER}"
+            IS_PRERELEASE="false"
+            TITLE="v${BASE_VER}"
+          else
+            TAG="dev-latest"
+            PKG_VER="${BASE_VER}_pre${GITHUB_RUN_NUMBER}"
+            IS_PRERELEASE="true"
+            TITLE="Dev Pre-release (${BASE_VER} @ ${SHORT_SHA})"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "pkg_ver=${PKG_VER}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "title=${TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build APK
+        shell: bash
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          sh scripts/build-apk.sh
+          cd build
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release delete "$TAG" --yes >/dev/null 2>&1 || true
+            git push origin ":refs/tags/${TAG}" >/dev/null 2>&1 || true
+            gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
+              --title "$TITLE" --prerelease --notes "Automated dev pre-release build."
+          else
+            gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
+              --title "$TITLE" --latest --notes "Release ${TAG}."
+          fi

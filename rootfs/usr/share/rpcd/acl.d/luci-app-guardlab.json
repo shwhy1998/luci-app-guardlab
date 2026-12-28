@@ -1,0 +1,28 @@
+{
+	"luci-app-guardlab": {
+		"description": "Grant access to GuardLab LuCI WAN inbound firewall",
+		"read": {
+			"ubus": {
+				"luci.guardlab": [
+					"status",
+					"dynamic_list",
+					"logs",
+					"detect_wan"
+				]
+			},
+			"uci": [ "guardlab" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.guardlab": [
+					"sync_and_apply",
+					"service_action",
+					"unban",
+					"ban",
+					"ban_permanent"
+				]
+			},
+			"uci": [ "guardlab" ]
+		}
+	}
+}
