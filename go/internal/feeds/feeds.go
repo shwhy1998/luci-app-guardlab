@@ -27,29 +27,14 @@ type FeedDef struct {
 func BuiltinFeeds() []FeedDef {
 	return []FeedDef{
 		{
-			ID:   "firehol_level1",
-			Name: "FireHOL Level 1",
-			URL:  "https://" + "raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
-		},
-		{
-			ID:   "spamhaus_drop",
-			Name: "Spamhaus DROP (IPv4)",
-			URL:  "https://" + "www.spamhaus.org/drop/drop.txt",
+			ID:   "littlejake_all",
+			Name: "LittleJake 全量聚合（国内 USTC + 主流国际源，V4+V6）",
+			URL:  "https://" + "cdn.jsdelivr.net/gh/LittleJake/ip-blacklist/all_blacklist.txt",
 		},
 		{
 			ID:   "spamhaus_dropv6",
-			Name: "Spamhaus DROPv6 (IPv6)",
+			Name: "Spamhaus DROPv6（权威恶意 IPv6 网段）",
 			URL:  "https://" + "www.spamhaus.org/drop/dropv6.txt",
-		},
-		{
-			ID:   "cinsscore",
-			Name: "CINSscore Badguys",
-			URL:  "https://" + "cinsscore.com/list/ci-badguys.txt",
-		},
-		{
-			ID:   "blocklist_de",
-			Name: "Blocklist.de All",
-			URL:  "https://" + "lists.blocklist.de/lists/all.txt",
 		},
 	}
 }
@@ -66,6 +51,25 @@ func GeoIPURLs(cc string) (v4URL string, v6URL string) {
 	low := strings.ToLower(strings.TrimSpace(cc))
 	base := "https://" + "www.ipdeny.com/ipblocks/data/aggregated/"
 	return base + low + "-aggregated.zone", "https://" + "www.ipdeny.com/ipv6/ipaddresses/aggregated/" + low + "-aggregated.zone"
+}
+
+func GeoIPDBURL() string {
+	return "https://" + "cdn.jsdelivr.net/gh/P3TERX/GeoLite.mmdb@download/GeoLite2-Country.mmdb"
+}
+
+// SyncGeoIPDB ensures a local Country.mmdb exists for IP region annotation.
+// If the file already exists and is newer than 7 days, it skips re-downloading.
+func SyncGeoIPDB(ctx context.Context, destPath string, proxyAddr string) error {
+	if fi, err := os.Stat(destPath); err == nil && fi.Size() > 100*1024 {
+		if time.Since(fi.ModTime()) < 7*24*time.Hour {
+			return nil
+		}
+	}
+	data, _, err := FetchWithFallback(ctx, GeoIPDBURL(), proxyAddr)
+	if err != nil {
+		return err
+	}
+	return WriteAtomic(destPath, data)
 }
 
 type SourceResult struct {

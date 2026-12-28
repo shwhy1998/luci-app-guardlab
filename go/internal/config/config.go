@@ -37,7 +37,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Enabled:           false,
-		Feeds:             []string{"firehol_level1", "spamhaus_drop", "spamhaus_dropv6"},
+		Feeds:             []string{"littlejake_all", "spamhaus_dropv6"},
 		GeoIPMode:         "off",
 		GeoIPCountries:    []string{"CN"},
 		AntiScanEnabled:   true,

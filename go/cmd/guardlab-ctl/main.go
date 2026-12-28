@@ -18,6 +18,7 @@ import (
 	"guardlab/internal/cidr"
 	"guardlab/internal/config"
 	"guardlab/internal/feeds"
+	"guardlab/internal/geoip"
 	"guardlab/internal/nft"
 )
 
@@ -172,12 +173,21 @@ func parseUserList(items []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
 	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }
 
+func openGeoDB() *geoip.DB {
+	db, err := geoip.Open(filepath.Join(dataDir, "Country.mmdb"))
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
 func cmdSync() {
 	cfg := loadConfig()
 	cacheDir := filepath.Join(dataDir, "feeds")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	rep := feeds.SyncAll(ctx, cacheDir, cfg.Feeds, cfg.CustomFeeds, cfg.GeoIPMode, cfg.GeoIPCountries, proxyAddr)
+	_ = feeds.SyncGeoIPDB(ctx, filepath.Join(dataDir, "Country.mmdb"), proxyAddr)
 	writeJSON(rep)
 }
 
@@ -443,6 +453,10 @@ func cmdDynamicList() {
 	if entries == nil {
 		entries = []nft.DynamicEntry{}
 	}
+	db := openGeoDB()
+	for i := range entries {
+		entries[i].Country = db.LookupLabel(entries[i].IP)
+	}
 	writeJSON(map[string]any{"ok": true, "entries": entries})
 }
 
@@ -488,60 +502,216 @@ func cmdBan(rawIP string, timeoutSec int) {
 var (
 	reTag   = regexp.MustCompile(`guardlab:([a-z]+)`)
 	reKV    = regexp.MustCompile(`\b(IN|SRC|DST|PROTO|SPT|DPT)=([^\s]+)`)
-	reStamp = regexp.MustCompile(`^([A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)`)
+	reStamp = regexp.MustCompile(`^(?:[A-Z][a-z]{2}\s+)?([A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)`)
 )
 
 func cmdLogs(limit int) {
+	type reasonRow struct {
+		Reason    string `json:"reason"`
+		Count     int    `json:"count"`
+		UniqueIPs int    `json:"unique_ips"`
+		LastTime  string `json:"last_time"`
+	}
+	type countryRow struct {
+		Country   string `json:"country"`
+		Count     int    `json:"count"`
+		UniqueIPs int    `json:"unique_ips"`
+		LastTime  string `json:"last_time"`
+	}
+	type portRow struct {
+		Proto     string `json:"proto"`
+		Port      string `json:"port"`
+		Count     int    `json:"count"`
+		UniqueIPs int    `json:"unique_ips"`
+		LastTime  string `json:"last_time"`
+	}
+
+	emptyResp := func() {
+		writeJSON(map[string]any{
+			"ok":           true,
+			"total_events": 0,
+			"unique_ips":   0,
+			"by_reason":    []reasonRow{},
+			"by_country":   []countryRow{},
+			"by_port":      []portRow{},
+		})
+	}
+
 	raw, err := exec.Command("logread", "-e", "guardlab:").Output()
 	if err != nil {
-		writeJSON(map[string]any{"ok": true, "entries": []any{}})
+		emptyResp()
 		return
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	type logEntry struct {
-		Time   string `json:"time"`
-		Reason string `json:"reason"`
-		In     string `json:"in"`
-		Src    string `json:"src"`
-		Dst    string `json:"dst"`
-		Proto  string `json:"proto"`
-		Dpt    string `json:"dpt"`
+	const maxScan = 2000
+	startIdx := 0
+	if len(lines) > maxScan {
+		startIdx = len(lines) - maxScan
 	}
-	var out []logEntry
-	for i := len(lines) - 1; i >= 0 && len(out) < limit; i-- {
+
+	db := openGeoDB()
+	ipCountryCache := map[string]string{}
+	lookupCountry := func(ip string) string {
+		if c, ok := ipCountryCache[ip]; ok {
+			return c
+		}
+		c := db.LookupLabel(ip)
+		ipCountryCache[ip] = c
+		return c
+	}
+
+	type agg struct {
+		count    int
+		ips      map[string]struct{}
+		lastTime string
+	}
+	addAgg := func(m map[string]*agg, key, ip, ts string) {
+		a := m[key]
+		if a == nil {
+			a = &agg{ips: map[string]struct{}{}}
+			m[key] = a
+		}
+		a.count++
+		if ip != "" {
+			a.ips[ip] = struct{}{}
+		}
+		if ts != "" {
+			a.lastTime = ts
+		}
+	}
+
+	totalEvents := 0
+	allIPs := map[string]struct{}{}
+	reasonAgg := map[string]*agg{}
+	countryAgg := map[string]*agg{}
+	portAgg := map[string]*agg{}
+
+	formatLogTimestamp := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return ""
+		}
+		for _, layout := range []string{
+			"Jan _2 15:04:05 2006",
+			"Jan _2 15:04:05",
+		} {
+			if t, err := time.Parse(layout, raw); err == nil {
+				return t.Format("01-02 15:04:05")
+			}
+		}
+		return raw
+	}
+
+	for i := startIdx; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		e := logEntry{}
+		var ts, reason, src, proto, dpt string
 		if m := reStamp.FindStringSubmatch(line); len(m) == 2 {
-			e.Time = m[1]
+			ts = formatLogTimestamp(m[1])
 		}
 		if m := reTag.FindStringSubmatch(line); len(m) == 2 {
-			e.Reason = m[1]
+			reason = m[1]
 		}
 		for _, m := range reKV.FindAllStringSubmatch(line, -1) {
 			switch m[1] {
-			case "IN":
-				e.In = m[2]
 			case "SRC":
-				e.Src = m[2]
-			case "DST":
-				e.Dst = m[2]
+				src = m[2]
 			case "PROTO":
-				e.Proto = m[2]
+				proto = m[2]
 			case "DPT":
-				e.Dpt = m[2]
+				dpt = m[2]
 			}
 		}
-		if e.Src != "" {
-			out = append(out, e)
+		if src == "" {
+			continue
+		}
+		totalEvents++
+		allIPs[src] = struct{}{}
+		if reason == "" {
+			reason = "other"
+		}
+		addAgg(reasonAgg, reason, src, ts)
+		addAgg(countryAgg, lookupCountry(src), src, ts)
+		if dpt != "" {
+			p := proto
+			if p == "" {
+				p = "-"
+			}
+			addAgg(portAgg, p+"/"+dpt, src, ts)
 		}
 	}
-	if out == nil {
-		out = []logEntry{}
+
+	byReason := make([]reasonRow, 0, len(reasonAgg))
+	for k, a := range reasonAgg {
+		byReason = append(byReason, reasonRow{
+			Reason:    k,
+			Count:     a.count,
+			UniqueIPs: len(a.ips),
+			LastTime:  a.lastTime,
+		})
 	}
-	writeJSON(map[string]any{"ok": true, "entries": out})
+	sort.Slice(byReason, func(i, j int) bool {
+		if byReason[i].Count != byReason[j].Count {
+			return byReason[i].Count > byReason[j].Count
+		}
+		return byReason[i].Reason < byReason[j].Reason
+	})
+
+	byCountry := make([]countryRow, 0, len(countryAgg))
+	for k, a := range countryAgg {
+		byCountry = append(byCountry, countryRow{
+			Country:   k,
+			Count:     a.count,
+			UniqueIPs: len(a.ips),
+			LastTime:  a.lastTime,
+		})
+	}
+	sort.Slice(byCountry, func(i, j int) bool {
+		if byCountry[i].Count != byCountry[j].Count {
+			return byCountry[i].Count > byCountry[j].Count
+		}
+		return byCountry[i].Country < byCountry[j].Country
+	})
+	if len(byCountry) > 15 {
+		byCountry = byCountry[:15]
+	}
+
+	byPort := make([]portRow, 0, len(portAgg))
+	for k, a := range portAgg {
+		parts := strings.SplitN(k, "/", 2)
+		proto, port := "-", k
+		if len(parts) == 2 {
+			proto, port = parts[0], parts[1]
+		}
+		byPort = append(byPort, portRow{
+			Proto:     proto,
+			Port:      port,
+			Count:     a.count,
+			UniqueIPs: len(a.ips),
+			LastTime:  a.lastTime,
+		})
+	}
+	sort.Slice(byPort, func(i, j int) bool {
+		if byPort[i].Count != byPort[j].Count {
+			return byPort[i].Count > byPort[j].Count
+		}
+		return byPort[i].Port < byPort[j].Port
+	})
+	if len(byPort) > 15 {
+		byPort = byPort[:15]
+	}
+
+	_ = limit
+	writeJSON(map[string]any{
+		"ok":           true,
+		"total_events": totalEvents,
+		"unique_ips":   len(allIPs),
+		"by_reason":    byReason,
+		"by_country":   byCountry,
+		"by_port":      byPort,
+	})
 }
 
 func writeJSON(v any) {
