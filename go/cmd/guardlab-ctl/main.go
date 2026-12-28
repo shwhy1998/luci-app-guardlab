@@ -22,7 +22,7 @@ import (
 	"guardlab/internal/nft"
 )
 
-const appVersion = "0.1.1"
+const appVersion = "0.1.2"
 
 var (
 	uciPath   = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")
@@ -193,10 +193,26 @@ func cmdSync() {
 	writeJSON(rep)
 }
 
+func renderConfig(path string, apply bool) (config.Config, error) {
+	cfg, err := config.LoadFile(path)
+	if err != nil {
+		return cfg, fmt.Errorf("read config failed: %w", err)
+	}
+	if apply && !cfg.Enabled {
+		return cfg, fmt.Errorf("GuardLab is disabled")
+	}
+	return cfg, nil
+}
+
 func cmdRender(apply bool) {
 	unlock := acquireLock(runDir)
 	defer unlock()
-	cfg := loadConfig()
+	// A scheduled sync may have finished after the user disabled GuardLab.
+	cfg, err := renderConfig(uciPath, apply)
+	if err != nil {
+		printErr(err.Error())
+		os.Exit(1)
+	}
 	ifaces := resolveWanIfaces(cfg)
 	if len(ifaces) == 0 {
 		printErr("no WAN interface detected; configure wan_ifaces manually")
@@ -284,9 +300,24 @@ func cmdRender(apply bool) {
 func cmdStop() {
 	unlock := acquireLock(runDir)
 	defer unlock()
-	_ = exec.Command("nft", "delete", "table", "inet", "guardlab").Run()
-	_ = os.Remove(filepath.Join(runDir, "applied_counts.json"))
+	if err := stopRules(runDir, exec.Command("nft", "-f", "-")); err != nil {
+		printErr(err.Error())
+		os.Exit(1)
+	}
 	writeJSON(map[string]any{"ok": true, "stopped": true})
+}
+
+func stopRules(dir string, cmd *exec.Cmd) error {
+	// As in nft.Render, ensure and delete in one transaction. An absent
+	// table is a successful stop without matching localized error text.
+	cmd.Stdin = strings.NewReader("table inet guardlab\ndelete table inet guardlab\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nft stop failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if err := os.Remove(filepath.Join(dir, "applied_counts.json")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove applied counts: %w", err)
+	}
+	return nil
 }
 
 type counterStat struct {
@@ -514,6 +545,8 @@ func cmdDynamicList() {
 }
 
 func cmdUnban(rawIP string) {
+	unlock := acquireLock(runDir)
+	defer unlock()
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
 		printErr("invalid IP address: " + rawIP)
@@ -533,6 +566,8 @@ func cmdUnban(rawIP string) {
 }
 
 func cmdBan(rawIP string, timeoutSec int) {
+	unlock := acquireLock(runDir)
+	defer unlock()
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
 		printErr("invalid IP address: " + rawIP)

@@ -85,12 +85,12 @@ func CustomFeedID(rawURL string) string {
 }
 
 type SourceResult struct {
-	ID       string `json:"id"`
-	OK       bool   `json:"ok"`
-	Cached   bool   `json:"cached"`
-	V4Count  int    `json:"v4_count"`
-	V6Count  int    `json:"v6_count"`
-	Error    string `json:"error,omitempty"`
+	ID      string `json:"id"`
+	OK      bool   `json:"ok"`
+	Cached  bool   `json:"cached"`
+	V4Count int    `json:"v4_count"`
+	V6Count int    `json:"v6_count"`
+	Error   string `json:"error,omitempty"`
 }
 
 type SyncReport struct {
@@ -152,13 +152,17 @@ func doFetch(ctx context.Context, client *http.Client, rawURL string) ([]byte, e
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	// Cap single feed download at 16 MiB
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	// Check one extra byte even for chunked or transparently decompressed bodies.
+	const maxBytes = 16 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("response exceeds 16 MiB")
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("empty response")
@@ -205,9 +209,26 @@ func CacheFile(cacheDir, id string) string {
 	return filepath.Join(cacheDir, safe+".txt")
 }
 
+func sourceCounts(id string, data []byte) (int, int) {
+	v4, v6, _ := cidr.ParseLines(bytes.NewReader(data), true)
+	// Match the family LoadMergedGeoIP actually consumes from each zone.
+	switch {
+	case strings.HasPrefix(id, "geo_v4_"):
+		return len(v4), 0
+	case strings.HasPrefix(id, "geo_v6_"):
+		return 0, len(v6)
+	default:
+		return len(v4), len(v6)
+	}
+}
+
 // SyncAll downloads requested feeds and GeoIP country zones into cacheDir, preserving
 // existing cached files if a remote source fails.
 func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string) SyncReport {
+	return syncAll(ctx, cacheDir, feedIDs, customURLs, geoMode, countries, proxyAddr, GeoIPURLs)
+}
+
+func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string, geoURLs func(string) (string, string)) SyncReport {
 	rep := SyncReport{
 		OK:   true,
 		Time: time.Now().Format("2006-01-02 15:04:05"),
@@ -222,26 +243,26 @@ func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 			rep.ProxyUsed = true
 		}
 		if err == nil {
-			v4, v6, _ := cidr.ParseLines(bytes.NewReader(data), true)
-			if len(v4)+len(v6) == 0 {
+			v4, v6 := sourceCounts(id, data)
+			if v4+v6 == 0 {
 				err = fmt.Errorf("no valid CIDRs parsed")
 			} else if werr := WriteAtomic(dst, data); werr != nil {
 				err = werr
 			} else {
 				res.OK = true
-				res.V4Count = len(v4)
-				res.V6Count = len(v6)
+				res.V4Count = v4
+				res.V6Count = v6
 				return res
 			}
 		}
 		res.Error = err.Error()
 		// Fallback to cached file if available
 		if cachedData, cerr := os.ReadFile(dst); cerr == nil {
-			v4, v6, _ := cidr.ParseLines(bytes.NewReader(cachedData), true)
-			if len(v4)+len(v6) > 0 {
+			v4, v6 := sourceCounts(id, cachedData)
+			if v4+v6 > 0 {
 				res.Cached = true
-				res.V4Count = len(v4)
-				res.V6Count = len(v6)
+				res.V4Count = v4
+				res.V6Count = v6
 				return res
 			}
 		}
@@ -268,7 +289,7 @@ func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 			if len(cc) != 2 {
 				continue
 			}
-			v4u, v6u := GeoIPURLs(cc)
+			v4u, v6u := geoURLs(cc)
 			rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+strings.ToLower(cc), v4u))
 			rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+strings.ToLower(cc), v6u))
 		}

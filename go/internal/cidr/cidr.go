@@ -47,6 +47,10 @@ func ParseLines(r io.Reader, filterUnsafe bool) (v4 []netip.Prefix, v6 []netip.P
 			v6 = append(v6, p)
 		}
 	}
+	// A read failure (including an oversized line) invalidates the entire feed.
+	if sc.Err() != nil {
+		return nil, nil, skipped + 1
+	}
 	return v4, v6, skipped
 }
 
