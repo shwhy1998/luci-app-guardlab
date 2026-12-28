@@ -105,9 +105,10 @@ jobs:
           if [ "$IS_PRERELEASE" = "true" ]; then
             gh release delete "$TAG" --yes >/dev/null 2>&1 || true
             git push origin ":refs/tags/${TAG}" >/dev/null 2>&1 || true
+            git tag -d "$TAG" >/dev/null 2>&1 || true
             gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
-              --title "$TITLE" --prerelease --notes "Automated dev pre-release build."
+              --target "$GITHUB_SHA" --title "$TITLE" --prerelease --notes "Automated dev pre-release build."
           else
             gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
-              --title "$TITLE" --latest --notes "Release ${TAG}."
+              --target "$GITHUB_SHA" --title "$TITLE" --latest --notes "Release ${TAG}."
           fi
