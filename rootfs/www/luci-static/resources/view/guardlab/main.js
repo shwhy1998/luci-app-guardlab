@@ -5,6 +5,7 @@
 'require ui';
 'require rpc';
 'require poll';
+'require dom';
 
 var callStatus = rpc.declare({
 	object: 'luci.guardlab',
