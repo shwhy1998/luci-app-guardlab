@@ -27,6 +27,7 @@ type RenderInput struct {
 type DynamicEntry struct {
 	IP         string `json:"ip"`
 	Family     string `json:"family"`
+	Country    string `json:"country,omitempty"`
 	ExpiresSec int64  `json:"expires_sec"`
 }
 
@@ -121,11 +122,7 @@ func Render(in RenderInput) (string, error) {
 		writeDropRule(&b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
 	}
 
-	// 3. Active dynamic banlist
-	writeDropRule(&b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(&b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
-
-	// 4. Exempt ports (e.g., IKEv2 udp/500,4500 or BT port) bypass threat feeds, GeoIP & anti-scan
+	// 3. Exempt ports (e.g., IKEv2 udp/500,4500 or BT port) bypass dynamic bans, threat feeds, GeoIP & anti-scan
 	tcpExempt, udpExempt := config.ParseExemptPorts(in.Config.ExemptPorts)
 	if len(tcpExempt) > 0 {
 		fmt.Fprintf(&b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
@@ -133,6 +130,10 @@ func Render(in RenderInput) (string, error) {
 	if len(udpExempt) > 0 {
 		fmt.Fprintf(&b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
 	}
+
+	// 4. Active dynamic banlist
+	writeDropRule(&b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
+	writeDropRule(&b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
 
 	// 5. Threat intelligence feeds
 	if len(in.FeedV4) > 0 {
