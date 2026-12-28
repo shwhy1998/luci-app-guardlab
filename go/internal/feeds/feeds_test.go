@@ -32,7 +32,7 @@ func TestSyncCustomFeedAndCacheFallback(t *testing.T) {
 	if !rep2.OK || len(rep2.Sources) != 1 || !rep2.Sources[0].Cached {
 		t.Fatalf("expected cached fallback on outage, got %+v", rep2)
 	}
-	if _, err := os.Stat(CacheFile(dir, "custom_1")); err != nil {
+	if _, err := os.Stat(CacheFile(dir, CustomFeedID(srv.URL))); err != nil {
 		t.Fatalf("cache file missing: %v", err)
 	}
 }

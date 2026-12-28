@@ -49,6 +49,7 @@ jobs:
           set -euo pipefail
           go vet ./scripts/mkapk.go
           sh -n rootfs/etc/init.d/guardlab
+          sh -n rootfs/etc/hotplug.d/iface/96-guardlab
           sh -n rootfs/etc/uci-defaults/99-guardlab-init
           sh -n scripts/build-apk.sh
           node --check rootfs/www/luci-static/resources/view/guardlab/main.js

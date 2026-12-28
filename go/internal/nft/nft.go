@@ -84,8 +84,54 @@ func Render(in RenderInput) (string, error) {
 		fmt.Fprintf(&b, "\tset scan_meter_v6 {\n\t\ttype ipv6_addr\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}\n\n")
 	}
 
-	// WAN interface match expression
+	// WAN interface match expression & exempt ports
 	ifaceExpr := formatIfaceMatch(in.WanIfaces)
+	tcpExempt, udpExempt := config.ParseExemptPorts(in.Config.ExemptPorts)
+
+	// Pre-conntrack raw hook (priority raw - 5): drops malformed TCP scans & blacklisted pure SYN floods before conntrack
+	b.WriteString("\tchain raw_prerouting {\n")
+	b.WriteString("\t\ttype filter hook prerouting priority raw - 5; policy accept;\n")
+	fmt.Fprintf(&b, "\t\tiifname %s meta l4proto tcp jump wan_raw\n", ifaceExpr)
+	b.WriteString("\t}\n\n")
+
+	b.WriteString("\tchain wan_raw {\n")
+	b.WriteString("\t\tip saddr { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return\n")
+	b.WriteString("\t\tip6 saddr { ::1, fe80::/10, fc00::/7 } return\n")
+	if len(in.AllowV4) > 0 {
+		b.WriteString("\t\tip saddr @allow_v4 return\n")
+	}
+	if len(in.AllowV6) > 0 {
+		b.WriteString("\t\tip6 saddr @allow_v6 return\n")
+	}
+	// Drop invalid/bogus TCP scan flag combinations before conntrack
+	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v4 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v6 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v4 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v6 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v4 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v6 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v4 drop\n")
+	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v6 drop\n")
+	// Only inspect pure inbound SYN packets here; SYN+ACK / ACK return traffic passes untouched to conntrack
+	b.WriteString("\t\ttcp flags & (fin|syn|rst|ack) != syn return\n")
+	if len(in.BlockV4) > 0 {
+		writeDropRule(&b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
+	}
+	if len(in.BlockV6) > 0 {
+		writeDropRule(&b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
+	}
+	if len(in.FeedV4) > 0 {
+		writeDropRule(&b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
+	}
+	if len(in.FeedV6) > 0 {
+		writeDropRule(&b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
+	}
+	if len(tcpExempt) > 0 {
+		fmt.Fprintf(&b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
+	}
+	writeDropRule(&b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
+	writeDropRule(&b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
+	b.WriteString("\t}\n\n")
 
 	// input & forward hooks (priority filter - 5: runs before fw4 filter)
 	b.WriteString("\tchain input {\n")
@@ -122,20 +168,7 @@ func Render(in RenderInput) (string, error) {
 		writeDropRule(&b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
 	}
 
-	// 3. Exempt ports (e.g., IKEv2 udp/500,4500 or BT port) bypass dynamic bans, threat feeds, GeoIP & anti-scan
-	tcpExempt, udpExempt := config.ParseExemptPorts(in.Config.ExemptPorts)
-	if len(tcpExempt) > 0 {
-		fmt.Fprintf(&b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
-	}
-	if len(udpExempt) > 0 {
-		fmt.Fprintf(&b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
-	}
-
-	// 4. Active dynamic banlist
-	writeDropRule(&b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(&b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
-
-	// 5. Threat intelligence feeds
+	// 3. Threat intelligence feeds (always enforced, even on anti-scan exempt ports)
 	if len(in.FeedV4) > 0 {
 		writeDropRule(&b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
 	}
@@ -143,7 +176,7 @@ func Render(in RenderInput) (string, error) {
 		writeDropRule(&b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
 	}
 
-	// 6. GeoIP inbound policy (only apply when non-empty to prevent lockouts if download failed)
+	// 4. GeoIP inbound policy (only apply when non-empty to prevent lockouts if download failed)
 	switch in.Config.GeoIPMode {
 	case "allow":
 		if len(in.GeoV4) > 0 {
@@ -161,20 +194,49 @@ func Render(in RenderInput) (string, error) {
 		}
 	}
 
+	// 5. Anti-scan exempt ports (bypass dynamic ban & anti-scan only; threat feeds still apply)
+	if len(tcpExempt) > 0 {
+		fmt.Fprintf(&b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
+	}
+	if len(udpExempt) > 0 {
+		fmt.Fprintf(&b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
+	}
+
+	// 6. Active dynamic banlist
+	writeDropRule(&b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
+	writeDropRule(&b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
+
 	// 7. Kernel-level anti-scan (rate-limited dynamic timeout ban)
 	if in.Config.AntiScanEnabled {
 		ratePerMin, burst := computeScanRate(in.Config.AntiScanThreshold, in.Config.AntiScanWindow)
-		logClause := ""
-		if in.Config.LogEnabled {
-			logClause = fmt.Sprintf("limit rate %s log prefix \"guardlab:scan \" ", in.Config.LogRate)
+		meterTimeout := in.Config.AntiScanWindow
+		if meterTimeout < 60 {
+			meterTimeout = 60
 		}
-		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout 60s limit rate over %d/minute burst %d packets } add @dynamic_v4 { ip saddr timeout %ds } counter name cnt_scan_v4 %sdrop\n",
-			ratePerMin, burst, banTimeout, logClause)
-		fmt.Fprintf(&b, "\t\tmeta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout 60s limit rate over %d/minute burst %d packets } add @dynamic_v6 { ip6 saddr timeout %ds } counter name cnt_scan_v6 %sdrop\n",
-			ratePerMin, burst, banTimeout, logClause)
+		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v4 { ip saddr timeout %ds } jump drop_scan_v4\n",
+			meterTimeout, ratePerMin, burst, banTimeout)
+		fmt.Fprintf(&b, "\t\tmeta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v6 { ip6 saddr timeout %ds } jump drop_scan_v6\n",
+			meterTimeout, ratePerMin, burst, banTimeout)
 	}
 
 	b.WriteString("\t}\n")
+
+	if in.Config.AntiScanEnabled {
+		b.WriteString("\n\tchain drop_scan_v4 {\n")
+		if in.Config.LogEnabled {
+			fmt.Fprintf(&b, "\t\tlimit rate %s log prefix \"guardlab:scan \"\n", in.Config.LogRate)
+		}
+		b.WriteString("\t\tcounter name cnt_scan_v4 drop\n")
+		b.WriteString("\t}\n")
+
+		b.WriteString("\n\tchain drop_scan_v6 {\n")
+		if in.Config.LogEnabled {
+			fmt.Fprintf(&b, "\t\tlimit rate %s log prefix \"guardlab:scan \"\n", in.Config.LogRate)
+		}
+		b.WriteString("\t\tcounter name cnt_scan_v6 drop\n")
+		b.WriteString("\t}\n")
+	}
+
 	b.WriteString("}\n")
 	return b.String(), nil
 }
@@ -195,10 +257,7 @@ func computeScanRate(threshold, windowSec int) (ratePerMin int, burst int) {
 
 func writeDropRule(b *strings.Builder, match, counterName, tag string, cfg config.Config) {
 	if cfg.LogEnabled {
-		fmt.Fprintf(b, "\t\t%s counter name %s limit rate %s log prefix \"guardlab:%s \" drop\n", match, counterName, cfg.LogRate, tag)
-		// Ensure packets exceeding log rate are STILL dropped!
-		fmt.Fprintf(b, "\t\t%s counter name %s drop\n", match, counterName)
-		return
+		fmt.Fprintf(b, "\t\t%s limit rate %s log prefix \"guardlab:%s \"\n", match, cfg.LogRate, tag)
 	}
 	fmt.Fprintf(b, "\t\t%s counter name %s drop\n", match, counterName)
 }

@@ -30,6 +30,8 @@ func TestRenderFullRuleset(t *testing.T) {
 	mustContain := []string{
 		"table inet guardlab",
 		"delete table inet guardlab",
+		"type filter hook prerouting priority raw - 5; policy accept;",
+		"tcp flags & (fin|syn|rst|ack) != syn return",
 		"type filter hook input priority filter - 5; policy accept;",
 		"type filter hook forward priority filter - 5; policy accept;",
 		"nd-router-advert",
@@ -38,11 +40,19 @@ func TestRenderFullRuleset(t *testing.T) {
 		"udp dport { 500, 4500, 51798 } return",
 		"ip saddr != @geo_v4 counter name cnt_geo_v4",
 		"add @scan_meter_v4",
+		"jump drop_scan_v4",
+		"chain drop_scan_v4",
 	}
 	for _, s := range mustContain {
 		if !strings.Contains(out, s) {
 			t.Errorf("rendered nft missing %q\n---\n%s", s, out)
 		}
+	}
+	if strings.Contains(out, "counter name cnt_feed_v4 limit rate") {
+		t.Errorf("writeDropRule must not put counter before limit rate (double-count bug)")
+	}
+	if strings.Contains(out, `log prefix "guardlab:scan " drop`) {
+		t.Errorf("anti-scan rule must not gate drop behind limit rate log")
 	}
 }
 

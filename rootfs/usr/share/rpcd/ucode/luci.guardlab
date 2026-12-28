@@ -68,11 +68,31 @@ const methods = {
 			if (enabled == '1') {
 				applyRes = runJSON(`${CTL} apply`);
 			}
-			return {
-				ok: !!(syncRes && syncRes.ok) && (enabled != '1' || !!(applyRes && applyRes.ok)),
+			let ok = !!(syncRes && syncRes.ok) && (enabled != '1' || !!(applyRes && applyRes.ok));
+			let errMsg = '';
+			if (!ok) {
+				if (applyRes && !applyRes.ok && applyRes.error) {
+					errMsg = applyRes.error;
+				} else if (syncRes && syncRes.error) {
+					errMsg = syncRes.error;
+				} else if (syncRes && type(syncRes.sources) == 'array') {
+					let failed = [];
+					for (let s in syncRes.sources) {
+						if (!s.ok && !s.cached)
+							push(failed, `${s.id}: ${s.error || 'failed'}`);
+					}
+					if (length(failed) > 0)
+						errMsg = join('; ', failed);
+				}
+			}
+			let resp = {
+				ok: ok,
 				sync: syncRes,
 				apply: applyRes
 			};
+			if (errMsg)
+				resp.error = errMsg;
+			return resp;
 		}
 	},
 
@@ -137,8 +157,11 @@ const methods = {
 				c.commit('guardlab');
 			}
 			runJSON(`${CTL} unban ${shellQuote(ip)}`);
-			let applyRes = runJSON(`${CTL} apply`);
-			return { ok: !!(applyRes && applyRes.ok), ip: ip, apply: applyRes };
+			if (c.get('guardlab', 'main', 'enabled') == '1') {
+				let applyRes = runJSON(`${CTL} apply`);
+				return { ok: !!(applyRes && applyRes.ok), ip: ip, apply: applyRes };
+			}
+			return { ok: true, ip: ip };
 		}
 	}
 };

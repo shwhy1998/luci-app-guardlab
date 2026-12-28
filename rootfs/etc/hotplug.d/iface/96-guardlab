@@ -1,0 +1,11 @@
+#!/bin/sh
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "wan6" ] || exit 0
+[ "$(uci -q get guardlab.main.enabled)" = "1" ] || exit 0
+
+if [ -x /etc/init.d/guardlab ]; then
+	/etc/init.d/guardlab reload >/dev/null 2>&1 &
+fi
+
+exit 0

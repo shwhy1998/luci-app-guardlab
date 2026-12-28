@@ -2,7 +2,7 @@
 set -eu
 
 PKG_NAME="luci-app-guardlab"
-PKG_VERSION="${PKG_VERSION:-0.1.0}"
+PKG_VERSION="${PKG_VERSION:-0.1.1}"
 PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_ARCH="${PKG_ARCH:-x86_64}"
 PKG_DESC="Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall"
@@ -29,6 +29,7 @@ echo "[2/4] Cross-compiling guardlab-ctl (linux/amd64)..."
 
 chmod 755 \
     "$STAGE_DIR/etc/init.d/guardlab" \
+    "$STAGE_DIR/etc/hotplug.d/iface/96-guardlab" \
     "$STAGE_DIR/etc/uci-defaults/99-guardlab-init" \
     "$STAGE_DIR/usr/bin/guardlab-ctl"
 chmod 644 \
@@ -41,6 +42,7 @@ chmod 644 \
 
 echo "[3/4] Running syntax checks..."
 sh -n "$STAGE_DIR/etc/init.d/guardlab"
+sh -n "$STAGE_DIR/etc/hotplug.d/iface/96-guardlab"
 sh -n "$STAGE_DIR/etc/uci-defaults/99-guardlab-init"
 
 echo "[4/4] Packaging APK..."
