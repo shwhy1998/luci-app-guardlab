@@ -44,3 +44,21 @@ config guardlab 'main'
 		t.Fatalf("unexpected exempt ports: tcp=%v udp=%v", tcp, udp)
 	}
 }
+
+func TestParseUCIEmptyFeeds(t *testing.T) {
+	raw := `
+config guardlab 'main'
+	option enabled '1'
+	option geoip_mode 'off'
+`
+	cfg, err := ParseUCI(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseUCI failed: %v", err)
+	}
+	if len(cfg.Feeds) != 0 {
+		t.Fatalf("expected empty feeds when none configured in main section, got %v", cfg.Feeds)
+	}
+	if len(cfg.GeoIPCountries) != 0 {
+		t.Fatalf("expected empty geoip_countries when none configured in main section, got %v", cfg.GeoIPCountries)
+	}
+}

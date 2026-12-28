@@ -65,8 +65,7 @@ func ParseUCI(r io.Reader) (Config, error) {
 	cfg := Default()
 	sc := bufio.NewScanner(r)
 	inMain := false
-	seenFeeds := false
-	seenGeoCountries := false
+	seenMain := false
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -77,6 +76,11 @@ func ParseUCI(r io.Reader) (Config, error) {
 			parts := tokenizeUCI(line)
 			if len(parts) >= 3 && parts[1] == "guardlab" && parts[2] == "main" {
 				inMain = true
+				if !seenMain {
+					cfg.Feeds = nil
+					cfg.GeoIPCountries = nil
+					seenMain = true
+				}
 			} else {
 				inMain = false
 			}
@@ -134,10 +138,6 @@ func ParseUCI(r io.Reader) (Config, error) {
 					cfg.WanIfaces = append(cfg.WanIfaces, val)
 				}
 			case "feeds":
-				if !seenFeeds {
-					cfg.Feeds = nil
-					seenFeeds = true
-				}
 				if val != "" {
 					cfg.Feeds = append(cfg.Feeds, val)
 				}
@@ -146,10 +146,6 @@ func ParseUCI(r io.Reader) (Config, error) {
 					cfg.CustomFeeds = append(cfg.CustomFeeds, val)
 				}
 			case "geoip_countries":
-				if !seenGeoCountries {
-					cfg.GeoIPCountries = nil
-					seenGeoCountries = true
-				}
 				cc := strings.ToUpper(strings.TrimSpace(val))
 				if len(cc) == 2 {
 					cfg.GeoIPCountries = append(cfg.GeoIPCountries, cc)

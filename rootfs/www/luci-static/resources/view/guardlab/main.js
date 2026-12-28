@@ -191,8 +191,11 @@ return view.extend({
 				syncBtn.disabled = true;
 				reloadBtn.disabled = true;
 				reloadBtn.textContent = '重载中…';
-				callServiceAction('reload').then(function() {
-					ui.addNotification(null, E('p', '防火墙规则已重载。'), 'info');
+				callServiceAction('reload').then(function(res) {
+					if (res && res.ok)
+						ui.addNotification(null, E('p', '防火墙规则已重载。'), 'info');
+					else
+						ui.addNotification(null, E('p', '重载失败：' + ((res && (res.error || res.output)) || '未知错误')), 'danger');
 				}).catch(function(err) {
 					ui.addNotification(null, E('p', '重载失败：' + String(err)), 'danger');
 				}).finally(function() {
@@ -232,7 +235,7 @@ return view.extend({
 			}
 
 			var rows = [
-				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.0')) ]),
+				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.1')) ]),
 				kvRow('监控接口', E('span', { style: MONO_STYLE }, ifaces)),
 				kvRow('规则规模', ruleParts.join(' · ')),
 				kvRow('累计拦截', fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) + '）· 动态封禁 ' + (st.dynamic_count || 0) + ' 个 IP'),
@@ -270,9 +273,18 @@ return view.extend({
 					type: 'button',
 					'class': 'cbi-button cbi-button-neutral',
 					click: function() {
-						callUnban(item.ip).then(function() {
-							ui.addNotification(null, E('p', '已解封 ' + item.ip), 'info');
+						unbanBtn.disabled = true;
+						permBtn.disabled = true;
+						callUnban(item.ip).then(function(res) {
+							if (res && res.ok)
+								ui.addNotification(null, E('p', '已解封 ' + item.ip), 'info');
+							else
+								ui.addNotification(null, E('p', '解封失败：' + ((res && res.error) || '未知错误')), 'danger');
 							return refreshAll();
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', '解封异常：' + String(err)), 'danger');
+							unbanBtn.disabled = false;
+							permBtn.disabled = false;
 						});
 					}
 				}, '解封');
@@ -282,9 +294,18 @@ return view.extend({
 					'class': 'cbi-button cbi-button-remove',
 					style: 'margin-left:6px;',
 					click: function() {
-						callBanPermanent(item.ip).then(function() {
-							ui.addNotification(null, E('p', '已将 ' + item.ip + ' 加入永久黑名单'), 'info');
+						unbanBtn.disabled = true;
+						permBtn.disabled = true;
+						callBanPermanent(item.ip).then(function(res) {
+							if (res && res.ok)
+								ui.addNotification(null, E('p', '已将 ' + item.ip + ' 加入永久黑名单'), 'info');
+							else
+								ui.addNotification(null, E('p', '拉黑失败：' + ((res && res.error) || '未知错误')), 'danger');
 							return refreshAll();
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', '拉黑异常：' + String(err)), 'danger');
+							unbanBtn.disabled = false;
+							permBtn.disabled = false;
 						});
 					}
 				}, '永久拉黑');
@@ -497,7 +518,7 @@ return view.extend({
 		o.retain = true;
 		o.placeholder = 'https://example.com/blocklist.txt';
 
-		o = ps.option(form.DynamicList, 'exempt_ports', '豁免端口', '跳过威胁源/GeoIP/防扫描，格式如 udp/500、tcp/51798、both/51798。');
+		o = ps.option(form.DynamicList, 'exempt_ports', '防扫描豁免端口', '仅跳过动态防扫描与动态封禁，威胁情报黑名单仍照常拦截；格式如 udp/500、tcp/51798、both/51798。');
 		o.depends('_show_advanced', '1');
 		o.retain = true;
 		o.placeholder = 'udp/500';

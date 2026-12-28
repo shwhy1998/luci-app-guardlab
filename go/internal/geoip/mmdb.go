@@ -114,19 +114,17 @@ func (db *DB) readNode(node uint32, bit byte) uint32 {
 	}
 }
 
-// LookupCountryCode returns the uppercase ISO 3166-1 alpha-2 country code (e.g. "US", "CN"),
-// "PRIVATE" for local/private addresses, or "" if not found.
-func (db *DB) LookupCountryCode(ipStr string) string {
+func (db *DB) lookupRecord(ipStr string) (string, map[string]any) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	addr = addr.Unmap()
 	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return "PRIVATE"
+		return "PRIVATE", nil
 	}
 	if db == nil {
-		return ""
+		return "", nil
 	}
 
 	var ipBytes []byte
@@ -139,7 +137,7 @@ func (db *DB) LookupCountryCode(ipStr string) string {
 		}
 	} else {
 		if db.ipVersion == 4 {
-			return ""
+			return "", nil
 		}
 		a6 := addr.As16()
 		ipBytes = a6[:]
@@ -151,19 +149,29 @@ func (db *DB) LookupCountryCode(ipStr string) string {
 		node = db.readNode(node, bit)
 	}
 	if node <= db.nodeCount {
-		return ""
+		return "", nil
 	}
 	offset := int(db.dataStart) + int(node-db.nodeCount-16)
 	if offset < int(db.dataStart) || offset >= len(db.data) {
-		return ""
+		return "", nil
 	}
 	val, _, err := decodeValue(db.data, offset, int(db.dataStart), 0)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	rec, ok := val.(map[string]any)
 	if !ok {
-		return ""
+		return "", nil
+	}
+	return "", rec
+}
+
+// LookupCountryCode returns the uppercase ISO 3166-1 alpha-2 country code (e.g. "US", "CN"),
+// "PRIVATE" for local/private addresses, or "" if not found.
+func (db *DB) LookupCountryCode(ipStr string) string {
+	special, rec := db.lookupRecord(ipStr)
+	if special != "" || rec == nil {
+		return special
 	}
 	if cc := extractISOCode(rec, "country"); cc != "" {
 		return cc
@@ -177,9 +185,37 @@ func (db *DB) LookupCountryCode(ipStr string) string {
 	return ""
 }
 
-// LookupLabel returns a human-readable Chinese region label like "美国 (US)" or "-".
+// LookupLabel returns a human-readable Chinese region label like "美国" or "未知".
+// Prefers concise local overrides (e.g. 香港/台湾/中国), then falls back to the
+// built-in zh-CN name from MaxMind GeoLite2-Country.mmdb so every country displays in Chinese.
 func (db *DB) LookupLabel(ipStr string) string {
-	return FormatCountry(db.LookupCountryCode(ipStr))
+	special, rec := db.lookupRecord(ipStr)
+	if special != "" {
+		return FormatCountry(special)
+	}
+	if rec == nil {
+		return "未知"
+	}
+	cc := extractISOCode(rec, "country")
+	nameZH := extractZHName(rec, "country")
+	if cc == "" {
+		cc = extractISOCode(rec, "registered_country")
+		nameZH = extractZHName(rec, "registered_country")
+	}
+	if cc == "" {
+		if s, ok := rec["iso_code"].(string); ok && s != "" {
+			cc = strings.ToUpper(s)
+		}
+	}
+	if cc != "" {
+		if zh, ok := countryNamesZH[cc]; ok {
+			return zh
+		}
+	}
+	if nameZH != "" {
+		return nameZH
+	}
+	return FormatCountry(cc)
 }
 
 func extractISOCode(rec map[string]any, key string) string {
@@ -189,6 +225,21 @@ func extractISOCode(rec map[string]any, key string) string {
 	}
 	if cc, ok := sub["iso_code"].(string); ok && cc != "" {
 		return strings.ToUpper(cc)
+	}
+	return ""
+}
+
+func extractZHName(rec map[string]any, key string) string {
+	sub, ok := rec[key].(map[string]any)
+	if !ok {
+		return ""
+	}
+	names, ok := sub["names"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if zh, ok := names["zh-CN"].(string); ok && strings.TrimSpace(zh) != "" {
+		return strings.TrimSpace(zh)
 	}
 	return ""
 }
@@ -420,6 +471,15 @@ var countryNamesZH = map[string]string{
 	"KZ":         "哈萨克斯坦",
 	"NZ":         "新西兰",
 	"SC":         "塞舌尔",
+	"PA":         "巴拿马",
+	"BZ":         "伯利兹",
+	"VG":         "英属维尔京群岛",
+	"CW":         "库拉索",
+	"CY":         "塞浦路斯",
+	"MT":         "马耳他",
+	"IS":         "冰岛",
+	"BY":         "白俄罗斯",
+	"GE":         "格鲁吉亚",
 	"LT":         "立陶宛",
 	"LV":         "拉脱维亚",
 	"EE":         "爱沙尼亚",
@@ -428,6 +488,7 @@ var countryNamesZH = map[string]string{
 	"SK":         "斯洛伐克",
 	"RS":         "塞尔维亚",
 	"HR":         "克罗地亚",
+	"SI":         "斯洛文尼亚",
 }
 
 // FormatCountry formats an ISO country code into a clean Chinese name.

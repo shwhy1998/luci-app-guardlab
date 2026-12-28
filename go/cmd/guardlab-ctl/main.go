@@ -22,7 +22,7 @@ import (
 	"guardlab/internal/nft"
 )
 
-const appVersion = "0.1.0"
+const appVersion = "0.1.1"
 
 var (
 	uciPath   = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")
@@ -182,6 +182,8 @@ func openGeoDB() *geoip.DB {
 }
 
 func cmdSync() {
+	unlock := acquireLock(runDir)
+	defer unlock()
 	cfg := loadConfig()
 	cacheDir := filepath.Join(dataDir, "feeds")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -192,6 +194,8 @@ func cmdSync() {
 }
 
 func cmdRender(apply bool) {
+	unlock := acquireLock(runDir)
+	defer unlock()
 	cfg := loadConfig()
 	ifaces := resolveWanIfaces(cfg)
 	if len(ifaces) == 0 {
@@ -253,6 +257,14 @@ func cmdRender(apply bool) {
 			printErr("nft apply failed: " + strings.TrimSpace(string(out)))
 			os.Exit(1)
 		}
+		if b, err := json.Marshal(map[string]int{
+			"feed_v4": len(feedV4),
+			"feed_v6": len(feedV6),
+			"geo_v4":  len(geoV4),
+			"geo_v6":  len(geoV6),
+		}); err == nil {
+			_ = feeds.WriteAtomic(filepath.Join(runDir, "applied_counts.json"), b)
+		}
 	}
 
 	writeJSON(map[string]any{
@@ -270,7 +282,10 @@ func cmdRender(apply bool) {
 }
 
 func cmdStop() {
+	unlock := acquireLock(runDir)
+	defer unlock()
 	_ = exec.Command("nft", "delete", "table", "inet", "guardlab").Run()
+	_ = os.Remove(filepath.Join(runDir, "applied_counts.json"))
 	writeJSON(map[string]any{"ok": true, "stopped": true})
 }
 
@@ -315,18 +330,56 @@ func cmdStatus() {
 	cacheDir := filepath.Join(dataDir, "feeds")
 	allowV4, allowV6 := parseUserList(cfg.Allowlist)
 	blockV4, blockV6 := parseUserList(cfg.Blocklist)
-	feedV4, feedV6 := feeds.LoadMergedFeeds(cacheDir, cfg.Feeds, cfg.CustomFeeds)
-	var geoV4, geoV6 []netip.Prefix
-	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
-		geoV4, geoV6 = feeds.LoadMergedGeoIP(cacheDir, cfg.GeoIPCountries)
-	}
 	dyn := listDynamicEntries()
 
-	var lastSync any
+	var lastSync map[string]any
 	if b, err := os.ReadFile(filepath.Join(dataDir, "last_sync.json")); err == nil {
 		var m map[string]any
 		if json.Unmarshal(b, &m) == nil {
 			lastSync = m
+		}
+	}
+
+	var appliedCounts map[string]any
+	if b, err := os.ReadFile(filepath.Join(runDir, "applied_counts.json")); err == nil {
+		var m map[string]any
+		if json.Unmarshal(b, &m) == nil {
+			appliedCounts = m
+		}
+	}
+
+	jsonInt := func(m map[string]any, key string) (int, bool) {
+		if m == nil {
+			return 0, false
+		}
+		v, ok := m[key].(float64)
+		return int(v), ok
+	}
+
+	feedV4Count, okFV4 := jsonInt(appliedCounts, "feed_v4")
+	feedV6Count, okFV6 := jsonInt(appliedCounts, "feed_v6")
+	if !okFV4 || !okFV6 {
+		feedV4Count, okFV4 = jsonInt(lastSync, "feed_v4_total")
+		feedV6Count, okFV6 = jsonInt(lastSync, "feed_v6_total")
+	}
+	if !okFV4 || !okFV6 {
+		fv4, fv6 := feeds.LoadMergedFeeds(cacheDir, cfg.Feeds, cfg.CustomFeeds)
+		feedV4Count, feedV6Count = len(fv4), len(fv6)
+	}
+
+	geoV4Count, geoV6Count := 0, 0
+	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
+		v4c, okGV4 := jsonInt(appliedCounts, "geo_v4")
+		v6c, okGV6 := jsonInt(appliedCounts, "geo_v6")
+		if !okGV4 || !okGV6 {
+			v4c, okGV4 = jsonInt(lastSync, "geo_v4_total")
+			v6c, okGV6 = jsonInt(lastSync, "geo_v6_total")
+		}
+		if okGV4 && okGV6 {
+			geoV4Count, geoV6Count = v4c, v6c
+		} else {
+			gv4, gv6 := feeds.LoadMergedGeoIP(cacheDir, cfg.GeoIPCountries)
+			geoV4Count, geoV6Count = len(gv4), len(gv6)
 		}
 	}
 
@@ -357,10 +410,10 @@ func cmdStatus() {
 		"allow_v6":      len(allowV6),
 		"block_v4":      len(blockV4),
 		"block_v6":      len(blockV6),
-		"feed_v4":       len(feedV4),
-		"feed_v6":       len(feedV6),
-		"geo_v4":        len(geoV4),
-		"geo_v6":        len(geoV6),
+		"feed_v4":       feedV4Count,
+		"feed_v6":       feedV6Count,
+		"geo_v4":        geoV4Count,
+		"geo_v6":        geoV6Count,
 		"dynamic_count": len(dyn),
 		"stats": map[string]any{
 			"allow_packets":   sumPkts("cnt_allow_v4", "cnt_allow_v6"),
@@ -418,15 +471,15 @@ func listDynamicEntries() []nft.DynamicEntry {
 			for _, el := range item.Set.Elem {
 				var obj struct {
 					Elem struct {
-						Val     string `json:"val"`
-						Expires int64  `json:"expires"`
-						Timeout int64  `json:"timeout"`
+						Val     string  `json:"val"`
+						Expires float64 `json:"expires"`
+						Timeout float64 `json:"timeout"`
 					} `json:"elem"`
 				}
 				if json.Unmarshal(el, &obj) == nil && obj.Elem.Val != "" {
-					exp := obj.Elem.Expires
+					exp := int64(obj.Elem.Expires)
 					if exp == 0 {
-						exp = obj.Elem.Timeout
+						exp = int64(obj.Elem.Timeout)
 					}
 					out = append(out, nft.DynamicEntry{
 						IP:         obj.Elem.Val,

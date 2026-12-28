@@ -3,6 +3,8 @@ package feeds
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"guardlab/internal/cidr"
+	"guardlab/internal/geoip"
 )
 
 type FeedDef struct {
@@ -69,7 +72,16 @@ func SyncGeoIPDB(ctx context.Context, destPath string, proxyAddr string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := geoip.FromBytes(data); err != nil {
+		return fmt.Errorf("invalid mmdb payload: %w", err)
+	}
 	return WriteAtomic(destPath, data)
+}
+
+// CustomFeedID returns a stable cache ID derived from the custom feed URL.
+func CustomFeedID(rawURL string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(rawURL)))
+	return "custom_" + hex.EncodeToString(sum[:4])
 }
 
 type SourceResult struct {
@@ -134,7 +146,7 @@ func doFetch(ctx context.Context, client *http.Client, rawURL string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "luci-app-guardlab/0.1.0")
+	req.Header.Set("User-Agent", "luci-app-guardlab")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -155,14 +167,37 @@ func doFetch(ctx context.Context, client *http.Client, rawURL string) ([]byte, e
 }
 
 func WriteAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func CacheFile(cacheDir, id string) string {
@@ -221,12 +256,12 @@ func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		}
 		rep.Sources = append(rep.Sources, fetchOne("feed_"+id, def.URL))
 	}
-	for i, u := range customURLs {
+	for _, u := range customURLs {
 		u = strings.TrimSpace(u)
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 			continue
 		}
-		rep.Sources = append(rep.Sources, fetchOne(fmt.Sprintf("custom_%d", i+1), u))
+		rep.Sources = append(rep.Sources, fetchOne(CustomFeedID(u), u))
 	}
 	if geoMode == "allow" || geoMode == "block" {
 		for _, cc := range countries {
@@ -268,8 +303,12 @@ func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4
 	for _, id := range feedIDs {
 		load("feed_" + id)
 	}
-	for i := range customURLs {
-		load(fmt.Sprintf("custom_%d", i+1))
+	for _, u := range customURLs {
+		u = strings.TrimSpace(u)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			continue
+		}
+		load(CustomFeedID(u))
 	}
 	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }
