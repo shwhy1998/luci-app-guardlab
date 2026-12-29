@@ -1,7 +1,7 @@
 #!/usr/bin/env ucode
 'use strict';
 
-import { popen } from 'fs';
+import { popen, open, unlink, chmod } from 'fs';
 import { cursor } from 'uci';
 
 const CTL = getenv('GUARDLAB_CTL_BIN') || '/usr/bin/guardlab-ctl';
@@ -50,12 +50,34 @@ const methods = {
 	},
 
 	logs: {
-		args: { limit: 80 },
+		args: { limit: 80, source: 'all' },
 		call: function(req) {
 			let lim = int(req.args?.limit || 80);
+			if (lim == null) lim = 80;
 			if (lim < 1) lim = 1;
 			if (lim > 500) lim = 500;
-			return runJSON(`${CTL} logs ${lim}`);
+			let src = trim('' + (req.args?.source != null ? req.args.source : 'all'));
+			if (src != 'all' && src != 'firewall' && src != 'nginx' && src != 'linkage')
+				src = 'all';
+			return runJSON(`${CTL} logs ${lim} ${src}`);
+		}
+	},
+
+	nginx_status: {
+		call: function() {
+			return runJSON(`${CTL} nginx-status`);
+		}
+	},
+
+	luci_entry_get: {
+		call: function() {
+			return runJSON(`${CTL} luci-entry-get`);
+		}
+	},
+
+	list_certs: {
+		call: function() {
+			return runJSON(`${CTL} certs`);
 		}
 	},
 
@@ -128,6 +150,7 @@ const methods = {
 			let t = int(req.args?.timeout || 3600);
 			if (!isSafeIP(ip))
 				return { ok: false, error: 'invalid ip' };
+			if (t == null) t = 3600;
 			if (t < 60) t = 60;
 			if (t > 604800) t = 604800;
 			return runJSON(`${CTL} ban ${shellQuote(ip)} ${t}`);
@@ -167,6 +190,87 @@ const methods = {
 			if (!unbanRes || !unbanRes.ok)
 				return { ok: true, ip: ip, apply: applyRes, warning: '永久黑名单已应用，但未能确认临时封禁已清除。' };
 			return { ok: true, ip: ip, apply: applyRes };
+		}
+	},
+
+	nginx_apply: {
+		call: function() {
+			return runJSON(`${CTL} nginx-apply`);
+		}
+	},
+
+	luci_entry_set: {
+		args: {
+			listen_ip: '',
+			ipv6: false,
+			http_enabled: true,
+			http_port: 80,
+			https_enabled: false,
+			https_port: 443,
+			cert_path: '',
+			key_path: '',
+			redirect_https: false,
+			lan_only: true
+		},
+		call: function(req) {
+			let args = req.args || {};
+			let listenIP = trim('' + (args.listen_ip != null ? args.listen_ip : ''));
+			if (listenIP != '' && match(listenIP, /^[0-9a-fA-F:.]+$/) == null)
+				return { ok: false, error: 'invalid listen_ip' };
+
+			let httpEnabled = args.http_enabled != null ? !!args.http_enabled : true;
+			let httpsEnabled = args.https_enabled != null ? !!args.https_enabled : false;
+			if (!httpEnabled && !httpsEnabled)
+				return { ok: false, error: 'at least one of HTTP or HTTPS must be enabled' };
+
+			let httpPort = int(args.http_port != null ? args.http_port : 80);
+			let httpsPort = int(args.https_port != null ? args.https_port : 443);
+			if (httpEnabled) {
+				if (httpPort == null || httpPort < 1 || httpPort > 65535)
+					return { ok: false, error: 'invalid http_port' };
+			} else if (httpPort == null) {
+				httpPort = 80;
+			}
+			if (httpsEnabled) {
+				if (httpsPort == null || httpsPort < 1 || httpsPort > 65535)
+					return { ok: false, error: 'invalid https_port' };
+			} else if (httpsPort == null) {
+				httpsPort = 443;
+			}
+
+			let payload = {
+				listen_ip: listenIP,
+				ipv6: !!args.ipv6,
+				http_enabled: httpEnabled,
+				http_port: httpPort,
+				https_enabled: httpsEnabled,
+				https_port: httpsPort,
+				cert_path: trim('' + (args.cert_path != null ? args.cert_path : '')),
+				key_path: trim('' + (args.key_path != null ? args.key_path : '')),
+				redirect_https: !!args.redirect_https,
+				lan_only: args.lan_only != null ? !!args.lan_only : true
+			};
+
+			let mp = popen('mktemp /tmp/guardlab-luci.XXXXXX 2>/dev/null', 'r');
+			if (!mp)
+				return { ok: false, error: 'mktemp failed' };
+			let tmpPath = trim(mp.read('all') || '');
+			mp.close();
+			if (!tmpPath)
+				return { ok: false, error: 'mktemp failed' };
+
+			chmod(tmpPath, 0o600);
+			let f = open(tmpPath, 'w');
+			if (!f) {
+				unlink(tmpPath);
+				return { ok: false, error: 'failed to write payload' };
+			}
+			f.write(sprintf('%J', payload));
+			f.close();
+
+			let res = runJSON(`${CTL} luci-entry-set < ${shellQuote(tmpPath)}`);
+			unlink(tmpPath);
+			return res;
 		}
 	}
 };

@@ -8,6 +8,9 @@ CTL_BIN="/usr/bin/guardlab-ctl"
 CRON_FILE="/etc/crontabs/root"
 CRON_TAG="# guardlab-auto-update"
 FEED_DIR="/etc/guardlab/feeds"
+RUN_DIR="/var/run/guardlab"
+
+extra_command "refresh_watch" "Reload watch config and dynamic WAN IPs"
 
 sync_cron() {
 	local enabled="$1" auto_update hour tmp
@@ -35,41 +38,76 @@ sync_cron() {
 	fi
 }
 
-# rc.common continues after start_service/stop_service and can mask a
-# nonzero return. Exit explicitly so the caller sees the control error.
-run_ctl() {
-	local result
-	result="$("$CTL_BIN" "$1" 2>&1)" || {
-		echo "$result" >&2
-		exit 1
-	}
+log_err() {
+	echo "$1" >&2
+	logger -t guardlab -p user.err "$1" 2>/dev/null || true
+}
+
+phase_a_firewall() {
+	local enabled out
+	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
+	sync_cron "$enabled"
+	mkdir -p "$FEED_DIR" "$RUN_DIR"
+	if [ "$enabled" = "1" ]; then
+		# If feed cache is empty on first start, attempt a quick initial sync (non-fatal)
+		if [ -z "$(ls -A "$FEED_DIR" 2>/dev/null)" ]; then
+			"$CTL_BIN" sync >/dev/null 2>&1 || true
+		fi
+		if ! out="$("$CTL_BIN" apply 2>&1)"; then
+			log_err "firewall apply failed: $out"
+		fi
+	else
+		if ! out="$("$CTL_BIN" stop 2>&1)"; then
+			log_err "firewall stop failed: $out"
+		fi
+	fi
+}
+
+phase_b_nginx_linkage() {
+	local linkage_enabled out
+	mkdir -p "$RUN_DIR"
+	if ! out="$("$CTL_BIN" nginx-apply --boot-safe 2>&1)"; then
+		log_err "nginx-apply failed: $out"
+	fi
+	linkage_enabled="$(uci -q get guardlab.linkage.enabled || echo 1)"
+	if [ "$linkage_enabled" = "1" ]; then
+		procd_open_instance watch
+		procd_set_param command "$CTL_BIN" watch
+		procd_set_param respawn
+		procd_set_param stderr 1
+		procd_close_instance
+	fi
+}
+
+refresh_watch() {
+	local out
+	if [ -x "$CTL_BIN" ]; then
+		out="$("$CTL_BIN" watch-reload 2>/dev/null)" || true
+		case "$out" in
+			*'"notified":true'*) return 0 ;;
+		esac
+	fi
+	procd_send_signal guardlab watch HUP >/dev/null 2>&1 || true
 }
 
 start_service() {
-	local enabled
-	enabled="$(uci -q get guardlab.main.enabled)" || {
-		echo "Failed to read guardlab.main.enabled" >&2
-		exit 1
-	}
-	sync_cron "$enabled"
-	if [ "$enabled" != "1" ]; then
-		stop_service
-		return
-	fi
-	mkdir -p "$FEED_DIR" /var/run/guardlab
-	# If feed cache is empty on first start, attempt a quick initial sync (non-fatal)
-	if [ -z "$(ls -A "$FEED_DIR" 2>/dev/null)" ]; then
-		"$CTL_BIN" sync >/dev/null 2>&1 || true
-	fi
-	run_ctl apply
+	phase_a_firewall
+	phase_b_nginx_linkage
 }
 
 stop_service() {
-	run_ctl stop
+	local out
+	if [ -x "$CTL_BIN" ]; then
+		if ! out="$("$CTL_BIN" stop 2>&1)"; then
+			log_err "firewall stop failed: $out"
+		fi
+	fi
 }
 
 reload_service() {
-	start_service
+	phase_a_firewall
+	phase_b_nginx_linkage
+	refresh_watch
 }
 
 service_triggers() {
