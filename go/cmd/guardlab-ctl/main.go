@@ -22,7 +22,7 @@ import (
 	"guardlab/internal/nft"
 )
 
-const appVersion = "0.1.3"
+const appVersion = "0.1.4"
 
 var (
 	uciPath   = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")

@@ -276,7 +276,7 @@ return view.extend({
 			}
 
 			var rows = [
-				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.3')) ]),
+				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.4')) ]),
 				kvRow('监控接口', E('span', { style: MONO_STYLE }, ifaces)),
 				kvRow('规则规模', ruleParts.join(' · ')),
 				kvRow('累计拦截', fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) + '）· 动态封禁 ' + (st.dynamic_count || 0) + ' 个 IP'),
