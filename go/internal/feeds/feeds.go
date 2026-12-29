@@ -239,6 +239,10 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		res := SourceResult{ID: id}
 		dst := CacheFile(cacheDir, id)
 		data, usedProxy, err := FetchWithFallback(ctx, rawURL, proxyAddr)
+		if err != nil && strings.HasPrefix(id, "custom_") {
+			// Transport errors may include the full URL, including credentials.
+			err = fmt.Errorf("custom feed download failed")
+		}
 		if usedProxy {
 			rep.ProxyUsed = true
 		}
@@ -304,10 +308,16 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		rep.GeoV6Total = len(gv6)
 	}
 
-	if b, err := json.MarshalIndent(rep, "", "  "); err == nil {
-		_ = WriteAtomic(filepath.Join(filepath.Dir(cacheDir), "last_sync.json"), b)
-	}
 	return rep
+}
+
+// SaveSyncReport persists the final report after all sync tasks have finished.
+func SaveSyncReport(cacheDir string, rep SyncReport) error {
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteAtomic(filepath.Join(filepath.Dir(cacheDir), "last_sync.json"), b)
 }
 
 func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
@@ -334,21 +344,42 @@ func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4
 	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }
 
+// LoadGeoIPForPolicy omits an incomplete allow set: using only the remaining
+// countries would block legitimate traffic from every missing country.
+func LoadGeoIPForPolicy(cacheDir string, countries []string, mode string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	return loadGeoIP(cacheDir, countries, mode == "allow")
+}
+
 func LoadMergedGeoIP(cacheDir string, countries []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	return loadGeoIP(cacheDir, countries, false)
+}
+
+func loadGeoIP(cacheDir string, countries []string, requireComplete bool) (v4 []netip.Prefix, v6 []netip.Prefix) {
 	var raw4, raw6 []netip.Prefix
+	complete4, complete6 := true, true
 	for _, cc := range countries {
 		low := strings.ToLower(strings.TrimSpace(cc))
 		if len(low) != 2 {
+			complete4, complete6 = false, false
 			continue
 		}
+		var a4, a6 []netip.Prefix
 		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v4_"+low)); err == nil {
-			a4, _, _ := cidr.ParseLines(bytes.NewReader(data), true)
-			raw4 = append(raw4, a4...)
+			a4, _, _ = cidr.ParseLines(bytes.NewReader(data), true)
 		}
 		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v6_"+low)); err == nil {
-			_, a6, _ := cidr.ParseLines(bytes.NewReader(data), true)
-			raw6 = append(raw6, a6...)
+			_, a6, _ = cidr.ParseLines(bytes.NewReader(data), true)
 		}
+		complete4 = complete4 && len(a4) > 0
+		complete6 = complete6 && len(a6) > 0
+		raw4 = append(raw4, a4...)
+		raw6 = append(raw6, a6...)
+	}
+	if requireComplete && !complete4 {
+		raw4 = nil
+	}
+	if requireComplete && !complete6 {
+		raw6 = nil
 	}
 	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }

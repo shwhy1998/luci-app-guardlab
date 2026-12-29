@@ -31,7 +31,7 @@ func main() {
 		stageDir = flag.String("stage", "", "staged rootfs directory")
 		outPath  = flag.String("out", "", "output .apk path")
 		pkgName  = flag.String("name", "luci-app-guardlab", "package name")
-		pkgVer   = flag.String("version", "0.1.3-r1", "package version")
+		pkgVer   = flag.String("version", "0.1.4-r1", "package version")
 		pkgArch  = flag.String("arch", "x86_64", "package architecture")
 		pkgDesc  = flag.String("desc", "Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall", "package description")
 		pkgLic   = flag.String("license", "MIT", "package license")

@@ -77,13 +77,20 @@ function fmtNum(n) {
 
 function syncSummary(report) {
 	var sources = report && Array.isArray(report.sources) ? report.sources : [];
-	var cached = sources.filter(function(s) { return s.cached; }).length;
-	var failed = sources.filter(function(s) { return !s.ok && !s.cached; }).length;
+	var feeds = sources.filter(function(s) { return s.id !== 'mmdb' && s.id !== 'sync_report'; });
+	var cached = feeds.filter(function(s) { return s.cached; }).length;
+	var failed = feeds.filter(function(s) { return !s.ok && !s.cached; }).length;
 	var parts = [];
 	if (failed) parts.push(failed + ' 个源同步失败且无可用缓存');
 	if (cached) parts.push(cached + ' 个源更新失败，已使用旧缓存');
+	sources.forEach(function(s) {
+		if (s.id === 'mmdb' && !s.ok)
+			parts.push(s.cached ? '归属地数据库更新失败，已使用旧库' : '归属地数据库更新失败且无可用旧库');
+		if (s.id === 'sync_report' && !s.ok)
+			parts.push('本次同步记录保存失败');
+	});
 	if (!parts.length) parts.push(report && report.ok ? '同步成功' : '同步失败');
-	return { text: parts.join('，'), warning: cached > 0 };
+	return { text: parts.join('，'), warning: sources.some(function(s) { return s.cached; }) };
 }
 
 function fmtTimeout(sec) {
@@ -231,6 +238,13 @@ return view.extend({
 		function renderStatus(st) {
 			st = st || {};
 			lastStatus = st;
+			if (!st.ok) {
+				var error = st.error === 'read GuardLab config failed'
+					? 'GuardLab 配置读取失败，请检查防护策略设置。'
+					: 'GuardLab 状态读取失败，请稍后重试。';
+				dom.content(statusBox, [ E('p', { role: 'alert' }, error) ]);
+				return;
+			}
 			var stats = st.stats || {};
 			var statusBadge = st.active
 				? E('strong', { style: 'color:#15803d;' }, '运行中')
@@ -244,6 +258,13 @@ return view.extend({
 			var ruleParts = [ '威胁源 ' + fmtNum(feedTotal) + ' 条（IPv4 ' + fmtNum(st.feed_v4 || 0) + ' / IPv6 ' + fmtNum(st.feed_v6 || 0) + '）' ];
 			var geoTotal = (st.geo_v4 || 0) + (st.geo_v6 || 0);
 			if (geoTotal > 0) ruleParts.push('GeoIP ' + fmtNum(geoTotal) + ' 条');
+			if (st.active && st.geoip_mode === 'allow') {
+				var missing = [];
+				if (st.geo_v4 === 0) missing.push('IPv4');
+				if (st.geo_v6 === 0) missing.push('IPv6');
+				if (missing.length)
+					ruleParts.push(missing.join(' 和 ') + ' 未启用地区限制，请检查所选地区的缓存是否完整');
+			}
 			var allowTotal = (st.allow_v4 || 0) + (st.allow_v6 || 0);
 			var blockTotal = (st.block_v4 || 0) + (st.block_v6 || 0);
 			if (allowTotal > 0 || blockTotal > 0)
@@ -255,7 +276,7 @@ return view.extend({
 			}
 
 			var rows = [
-				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.3')) ]),
+				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.4')) ]),
 				kvRow('监控接口', E('span', { style: MONO_STYLE }, ifaces)),
 				kvRow('规则规模', ruleParts.join(' · ')),
 				kvRow('累计拦截', fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) + '）· 动态封禁 ' + (st.dynamic_count || 0) + ' 个 IP'),
@@ -399,7 +420,7 @@ return view.extend({
 					var m = reasonMap[row.key] || {};
 					return E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td' }, REASON_LABELS[row.key] || row.key),
-						E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(row.pkts)),
+						E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(row.pkts) : '—'),
 						E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(m.count || 0)),
 						E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(m.unique_ips || 0)),
 						E('td', { 'class': 'td', style: MONO_STYLE }, m.last_time || '-')
@@ -514,6 +535,13 @@ return view.extend({
 		o.depends('geoip_mode', 'block');
 		o.retain = true;
 		o.placeholder = 'CN';
+		o.validate = function(section_id, value) {
+			var codes = Array.isArray(value) ? value : [ value ];
+			return codes.every(function(code) {
+				var cc = String(code || '').trim();
+				return !cc || /^[A-Za-z]{2}$/.test(cc);
+			}) || '每个国家代码须为两个英文字母，例如 CN。';
+		};
 
 		o = ps.option(form.Flag, 'antiscan_enabled', '内核级动态防扫描', '同一来源的非豁免 WAN 入站新建流量超过阈值时，自动临时封禁该来源。');
 		o.default = '1';
