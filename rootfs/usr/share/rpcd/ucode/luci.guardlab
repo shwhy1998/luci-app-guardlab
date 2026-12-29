@@ -17,6 +17,11 @@ function shellQuote(s) {
 	return "'" + replace(s, "'", "'\\''") + "'";
 }
 
+function toInt(v) {
+	let n = int(v);
+	return (n == null || n != n) ? null : n;
+}
+
 function runJSON(cmd) {
 	let p = popen(cmd + ' 2>/dev/null', 'r');
 	if (!p)
@@ -52,7 +57,7 @@ const methods = {
 	logs: {
 		args: { limit: 80, source: 'all' },
 		call: function(req) {
-			let lim = int(req.args?.limit || 80);
+			let lim = toInt(req.args?.limit != null ? req.args.limit : 80);
 			if (lim == null) lim = 80;
 			if (lim < 1) lim = 1;
 			if (lim > 500) lim = 500;
@@ -147,7 +152,7 @@ const methods = {
 		args: { ip: '', timeout: 3600 },
 		call: function(req) {
 			let ip = trim(req.args?.ip || '');
-			let t = int(req.args?.timeout || 3600);
+			let t = toInt(req.args?.timeout != null ? req.args.timeout : 3600);
 			if (!isSafeIP(ip))
 				return { ok: false, error: 'invalid ip' };
 			if (t == null) t = 3600;
@@ -223,8 +228,8 @@ const methods = {
 			if (!httpEnabled && !httpsEnabled)
 				return { ok: false, error: 'at least one of HTTP or HTTPS must be enabled' };
 
-			let httpPort = int(args.http_port != null ? args.http_port : 80);
-			let httpsPort = int(args.https_port != null ? args.https_port : 443);
+			let httpPort = toInt(args.http_port != null ? args.http_port : 80);
+			let httpsPort = toInt(args.https_port != null ? args.https_port : 443);
 			if (httpEnabled) {
 				if (httpPort == null || httpPort < 1 || httpPort > 65535)
 					return { ok: false, error: 'invalid http_port' };

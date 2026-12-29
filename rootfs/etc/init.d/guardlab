@@ -105,9 +105,15 @@ stop_service() {
 }
 
 reload_service() {
-	phase_a_firewall
-	phase_b_nginx_linkage
-	refresh_watch
+	local was_running=0
+	if [ "$(uci -q get guardlab.linkage.enabled || echo 1)" = "1" ] && \
+	   [ -S "$RUN_DIR/watch.sock" ]; then
+		was_running=1
+	fi
+	rc_procd start_service "$@"
+	if [ "$was_running" = "1" ]; then
+		refresh_watch
+	fi
 }
 
 service_triggers() {
