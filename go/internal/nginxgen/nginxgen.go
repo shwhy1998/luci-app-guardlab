@@ -90,11 +90,6 @@ type fallbackKey struct {
 	tls  bool
 }
 
-type fallbackEntry struct {
-	enabled bool
-	ipv6    bool
-}
-
 type fileBackup struct {
 	path    string
 	bakPath string
@@ -554,27 +549,20 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 	var b strings.Builder
 	b.WriteString("# Managed by GuardLab. Do not edit manually.\n")
 
-	fallbacks := make(map[fallbackKey]*fallbackEntry)
+	fallbacks := make(map[fallbackKey]bool)
 	for _, s := range sites {
-		k := fallbackKey{bind: s.bind, port: s.cfg.ListenPort, tls: s.cfg.TLS}
-		fe, ok := fallbacks[k]
-		if !ok {
-			fe = &fallbackEntry{}
-			fallbacks[k] = fe
+		if !s.cfg.SNIFallback {
+			continue
 		}
-		if s.cfg.SNIFallback {
-			fe.enabled = true
-		}
+		fallbacks[fallbackKey{bind: s.bind, port: s.cfg.ListenPort, tls: s.cfg.TLS}] = true
 		if s.cfg.ListenIP == "" && s.cfg.IPv6 {
-			fe.ipv6 = true
+			fallbacks[fallbackKey{bind: "::", port: s.cfg.ListenPort, tls: s.cfg.TLS}] = true
 		}
 	}
 
-	var keys []fallbackKey
-	for k, fe := range fallbacks {
-		if fe.enabled {
-			keys = append(keys, k)
-		}
+	keys := make([]fallbackKey, 0, len(fallbacks))
+	for k := range fallbacks {
+		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].port != keys[j].port {
@@ -589,16 +577,12 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 	syslogLine := fmt.Sprintf("syslog:server=unix:%s,tag=guardlab_sec,nohostname guardlab_sec if=$gl_sec_log;", sockPath)
 
 	for _, k := range keys {
-		fe := fallbacks[k]
 		sslTok := ""
 		if k.tls {
 			sslTok = " ssl"
 		}
 		b.WriteString("\nserver {\n")
 		fmt.Fprintf(&b, "    listen %s%s default_server;\n", formatListenAddr(k.bind, k.port), sslTok)
-		if k.bind == "" && fe.ipv6 {
-			fmt.Fprintf(&b, "    listen [::]:%d%s default_server;\n", k.port, sslTok)
-		}
 		b.WriteString("    server_name _;\n")
 		if k.tls {
 			b.WriteString("    ssl_reject_handshake on;\n")
@@ -699,6 +683,8 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 				b.WriteString("        proxy_ssl_verify off;\n")
 			} else {
 				b.WriteString("        proxy_ssl_verify on;\n")
+				b.WriteString("        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n")
+				b.WriteString("        proxy_ssl_server_name on;\n")
 			}
 		}
 		fmt.Fprintf(&b, "        proxy_read_timeout %ds;\n", s.readTimeout)
@@ -949,11 +935,12 @@ func ApplySites(cfg config.Config, luci config.LuciEntryConfig, opts ApplyOption
 	clearLastError(opts.ErrorPath)
 	if opts.RunReload != nil {
 		if err := opts.RunReload(); err != nil {
+			restoreBackups(backups)
 			writeLastError(opts.ErrorPath, "reload", err.Error())
 			if opts.BootSafe {
 				return nil
 			}
-			return fmt.Errorf("nginx reload failed: %w", err)
+			return fmt.Errorf("nginx reload failed (rolled back): %w", err)
 		}
 	}
 	return nil

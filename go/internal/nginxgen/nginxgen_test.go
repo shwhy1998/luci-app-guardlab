@@ -311,10 +311,67 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if got := strings.Count(files.SitesConf, "default_server;"); got != 2 {
-			t.Errorf("expected 2 default_server listen lines (IPv4+IPv6) for one merged fallback block, got %d:\n%s", got, files.SitesConf)
+			t.Errorf("expected 2 default_server listen lines (IPv4+IPv6), got %d:\n%s", got, files.SitesConf)
 		}
-		if got := strings.Count(files.SitesConf, "ssl_reject_handshake on;"); got != 1 {
-			t.Errorf("expected 1 ssl_reject_handshake block, got %d", got)
+		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		}
+		if got := strings.Count(files.SitesConf, "listen [::]:8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv6 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		}
+		if got := strings.Count(files.SitesConf, "ssl_reject_handshake on;"); got != 2 {
+			t.Errorf("expected 2 ssl_reject_handshake blocks (IPv4+IPv6), got %d", got)
+		}
+	})
+
+	t.Run("fallback_dedups_wildcard_ipv6_and_explicit_colon_colon", func(t *testing.T) {
+		cfg := validBaseConfig()
+		s1 := validBaseSite("s1")
+		s1.Domains = []string{"a.example.com"}
+		s1.ListenIP = ""
+		s1.IPv6 = true
+		s1.SNIFallback = true
+		s2 := validBaseSite("s2")
+		s2.Domains = []string{"b.example.com"}
+		s2.ListenIP = "::"
+		s2.SNIFallback = true
+		cfg.Sites = []config.SiteConfig{s1, s2}
+
+		files, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		}
+		if got := strings.Count(files.SitesConf, "listen [::]:8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv6 fallback listen line (no duplicate), got %d:\n%s", got, files.SitesConf)
+		}
+	})
+
+	t.Run("fallback_does_not_leak_to_ipv6_when_sni_fallback_false", func(t *testing.T) {
+		cfg := validBaseConfig()
+		s1 := validBaseSite("s1")
+		s1.Domains = []string{"a.example.com"}
+		s1.ListenIP = ""
+		s1.IPv6 = false
+		s1.SNIFallback = true
+		s2 := validBaseSite("s2")
+		s2.Domains = []string{"b.example.com"}
+		s2.ListenIP = ""
+		s2.IPv6 = true
+		s2.SNIFallback = false
+		cfg.Sites = []config.SiteConfig{s1, s2}
+
+		files, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		}
+		if strings.Contains(files.SitesConf, "listen [::]:8443 ssl default_server;") {
+			t.Errorf("must not emit IPv6 fallback when only IPv4 site enabled SNIFallback:\n%s", files.SitesConf)
 		}
 	})
 }
@@ -527,6 +584,8 @@ func TestRenderHTTPAndSitesContract(t *testing.T) {
 			`add_header X-Frame-Options "SAMEORIGIN" always;`,
 			"proxy_ssl_verify off;",
 			"proxy_ssl_verify on;",
+			"proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;",
+			"proxy_ssl_server_name on;",
 			"burst=60 nodelay;",
 			"limit_conn gl_conn 30;",
 			"burst=15 nodelay;",
@@ -780,6 +839,55 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 		le := ReadLastError(errPath)
 		if le == nil || le.Stage != "validate" {
 			t.Errorf("expected validate LastError, got %+v", le)
+		}
+	})
+
+	t.Run("reload_failure_rolls_back_and_records_error", func(t *testing.T) {
+		opts := ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ErrorPath:    errPath,
+			SockPath:     "/var/run/guardlab/nginx.sock",
+			ValidateCert: noopValidateCert,
+			RunTest:      func(string) error { return nil },
+			RunReload:    func() error { return errors.New("reload failed") },
+		}
+		if err := ApplySites(cfg, luci, opts); err == nil {
+			t.Fatalf("expected error on failing RunReload")
+		}
+		gotHTTP, _ := os.ReadFile(httpPath)
+		gotSites, _ := os.ReadFile(sitesPath)
+		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
+			t.Errorf("expected byte-for-byte rollback on reload failure, got HTTP=%q SITES=%q", gotHTTP, gotSites)
+		}
+		le := ReadLastError(errPath)
+		if le == nil || le.Stage != "reload" || !strings.Contains(le.Message, "reload failed") {
+			t.Errorf("unexpected LastError on reload failure: %+v", le)
+		}
+	})
+
+	t.Run("boot_safe_reload_failure_rolls_back_and_returns_nil", func(t *testing.T) {
+		opts := ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ErrorPath:    errPath,
+			SockPath:     "/var/run/guardlab/nginx.sock",
+			BootSafe:     true,
+			ValidateCert: noopValidateCert,
+			RunTest:      func(string) error { return nil },
+			RunReload:    func() error { return errors.New("boot reload failed") },
+		}
+		if err := ApplySites(cfg, luci, opts); err != nil {
+			t.Fatalf("BootSafe must return nil on reload failure, got %v", err)
+		}
+		gotHTTP, _ := os.ReadFile(httpPath)
+		gotSites, _ := os.ReadFile(sitesPath)
+		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
+			t.Errorf("expected byte-for-byte rollback on BootSafe reload failure, got HTTP=%q SITES=%q", gotHTTP, gotSites)
+		}
+		le := ReadLastError(errPath)
+		if le == nil || le.Stage != "reload" || !strings.Contains(le.Message, "boot reload failed") {
+			t.Errorf("unexpected LastError on BootSafe reload failure: %+v", le)
 		}
 	})
 
