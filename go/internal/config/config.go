@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -60,37 +61,31 @@ func LoadFile(path string) (Config, error) {
 	return ParseUCI(f)
 }
 
+var countryCode = regexp.MustCompile(`^[A-Za-z]{2}$`)
+
 // ParseUCI parses the `config guardlab 'main'` section from an OpenWrt UCI config file.
 func ParseUCI(r io.Reader) (Config, error) {
 	cfg := Default()
 	sc := bufio.NewScanner(r)
 	inMain := false
 	seenMain := false
+	invalidCountry := false
 
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		parts := tokenizeUCI(strings.TrimSpace(sc.Text()))
+		if len(parts) == 0 {
 			continue
 		}
-		if strings.HasPrefix(line, "config ") {
-			parts := tokenizeUCI(line)
-			if len(parts) >= 3 && parts[1] == "guardlab" && parts[2] == "main" {
-				inMain = true
-				if !seenMain {
-					cfg.Feeds = nil
-					cfg.GeoIPCountries = nil
-					seenMain = true
-				}
-			} else {
-				inMain = false
+		if parts[0] == "config" {
+			inMain = len(parts) >= 3 && parts[1] == "guardlab" && parts[2] == "main"
+			if inMain && !seenMain {
+				cfg.Feeds = nil
+				cfg.GeoIPCountries = nil
+				seenMain = true
 			}
 			continue
 		}
-		if !inMain {
-			continue
-		}
-		parts := tokenizeUCI(line)
-		if len(parts) < 3 {
+		if !inMain || len(parts) < 3 {
 			continue
 		}
 		kind, key, val := parts[0], parts[1], parts[2]
@@ -146,9 +141,11 @@ func ParseUCI(r io.Reader) (Config, error) {
 					cfg.CustomFeeds = append(cfg.CustomFeeds, val)
 				}
 			case "geoip_countries":
-				cc := strings.ToUpper(strings.TrimSpace(val))
-				if len(cc) == 2 {
-					cfg.GeoIPCountries = append(cfg.GeoIPCountries, cc)
+				cc := strings.TrimSpace(val)
+				if countryCode.MatchString(cc) {
+					cfg.GeoIPCountries = append(cfg.GeoIPCountries, strings.ToUpper(cc))
+				} else if cc != "" {
+					invalidCountry = true
 				}
 			case "exempt_ports":
 				if val != "" {
@@ -167,6 +164,13 @@ func ParseUCI(r io.Reader) (Config, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return cfg, err
+	}
+	if !seenMain {
+		return cfg, fmt.Errorf("missing UCI section: config guardlab 'main'")
+	}
+	// The mode may follow the list. Allow disabling GeoIP even with stale invalid entries.
+	if invalidCountry && cfg.GeoIPMode != "off" {
+		return cfg, fmt.Errorf("invalid geoip_countries: expected two ASCII letters per country code")
 	}
 	return cfg, nil
 }

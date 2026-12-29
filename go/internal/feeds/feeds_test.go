@@ -50,6 +50,69 @@ func checkFallback(t *testing.T, src SourceResult, path, old string) {
 	}
 }
 
+func TestCustomDownloadErrorRedactedBeforeReportSave(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "feeds")
+	path := filepath.Join(dir, "last_sync.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rep := SyncAll(ctx, cache, nil, []string{"http://127.0.0.1/private?token=test-secret"}, "off", nil, "")
+	if rep.OK || len(rep.Sources) != 1 || rep.Sources[0].Error == "" {
+		t.Fatalf("missing failure report")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("SyncAll should leave persistence to the caller")
+	}
+	if err := SaveSyncReport(cache, rep); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "test-secret") || strings.Contains(string(data), "127.0.0.1") {
+		t.Fatal("missing report or sensitive URL persisted")
+	}
+}
+
+func TestGeoIPAllowRequiresEveryCountryPerFamily(t *testing.T) {
+	const v4 = "198.51.100.0/24\n"
+	const v6 = "2001:db8:1::/48\n"
+	for _, tc := range []struct {
+		name, second4, second6       string
+		want4, want6, allow4, allow6 int
+	}{
+		{"complete", v4, v6, 2, 2, 2, 2},
+		{"missing v4", "", v6, 1, 2, 0, 2},
+		{"broken v6", v4, "invalid\n", 2, 1, 2, 0},
+		{"swapped families", v6, v4, 1, 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for id, data := range map[string]string{
+				"geo_v4_us": "203.0.113.0/24\n", "geo_v6_us": "2001:db8:3::/48\n",
+				"geo_v4_ca": tc.second4, "geo_v6_ca": tc.second6,
+			} {
+				if data != "" {
+					if err := os.WriteFile(CacheFile(dir, id), []byte(data), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			countries := []string{"US", "CA"}
+			raw4, raw6 := LoadMergedGeoIP(dir, countries)
+			if len(raw4) != tc.want4 || len(raw6) != tc.want6 {
+				t.Fatalf("cached counts: %d/%d", len(raw4), len(raw6))
+			}
+			block4, block6 := LoadGeoIPForPolicy(dir, countries, "block")
+			if len(block4) != tc.want4 || len(block6) != tc.want6 {
+				t.Fatalf("block counts: %d/%d", len(block4), len(block6))
+			}
+			allow4, allow6 := LoadGeoIPForPolicy(dir, countries, "allow")
+			if len(allow4) != tc.allow4 || len(allow6) != tc.allow6 {
+				t.Fatalf("allow counts: %d/%d", len(allow4), len(allow6))
+			}
+		})
+	}
+}
+
 func TestGeoWrongFamilyKeepsCache(t *testing.T) {
 	const v4 = "198.51.100.0/24\n"
 	const v6 = "2001:db8::/32\n"

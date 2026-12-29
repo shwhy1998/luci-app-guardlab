@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -9,8 +10,83 @@ import (
 	"strings"
 	"testing"
 
+	"guardlab/internal/feeds"
 	"guardlab/internal/nft"
 )
+
+func TestReadConfigFailure(t *testing.T) {
+	if mode := os.Getenv("GUARDLAB_TEST_BAD_UCI"); mode != "" {
+		os.Args = []string{"guardlab-ctl", mode}
+		main()
+		return
+	}
+	for _, mode := range []string{"status", "sync"} {
+		dir := t.TempDir()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestReadConfigFailure$")
+		cmd.Env = append(os.Environ(), "GUARDLAB_TEST_BAD_UCI="+mode,
+			"GUARDLAB_UCI_PATH="+filepath.Join(dir, "missing"),
+			"GUARDLAB_RUN_DIR="+dir, "GUARDLAB_DATA_DIR="+dir)
+		out, err := cmd.Output()
+		var res map[string]any
+		if err == nil || json.Unmarshal(out, &res) != nil || res["ok"] != false || res["error"] != "read GuardLab config failed" {
+			t.Fatalf("%s should report failed config read, got %s (%v)", mode, out, err)
+		}
+	}
+}
+
+func TestSyncMMDBReport(t *testing.T) {
+	// Minimal MMDB tree, separator and metadata for a usable old database.
+	valid := append(make([]byte, 22), "\xab\xcd\xefMaxMind.com\xe3\x4anode_count\xc1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04"...)
+	for _, tt := range []struct {
+		name               string
+		old                []byte
+		failed, cached, ok bool
+	}{
+		{"success", valid, false, false, true},
+		{"usable fallback", valid, true, true, true},
+		{"missing", nil, true, false, false},
+		{"broken", []byte("invalid"), true, false, false},
+		{"invalid fresh cache", []byte("invalid"), false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.old != nil {
+				if err := os.WriteFile(filepath.Join(dir, "Country.mmdb"), tt.old, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var failure error
+			if tt.failed {
+				failure = fmt.Errorf("https://private.invalid/?secret")
+			}
+			rep := finishSync(dir, feeds.SyncReport{OK: true, FeedV4Total: 17}, failure)
+			if rep.OK != tt.ok || len(rep.Sources) != 1 || rep.FeedV4Total != 17 {
+				t.Fatalf("unexpected report: %+v", rep)
+			}
+			src := rep.Sources[0]
+			if src.ID != "mmdb" || src.Cached != tt.cached || src.OK != (tt.ok && !tt.cached) || src.OK != (src.Error == "") {
+				t.Fatalf("unexpected MMDB result: %+v", src)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "last_sync.json"))
+			var saved feeds.SyncReport
+			if err != nil || strings.Contains(string(data), "secret") || json.Unmarshal(data, &saved) != nil ||
+				saved.OK != rep.OK || len(saved.Sources) != 1 || saved.Sources[0] != src {
+				t.Fatalf("persisted report mismatch: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncReportWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "last_sync.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rep := finishSync(dir, feeds.SyncReport{OK: true}, nil)
+	if rep.OK || len(rep.Sources) != 2 || rep.Sources[1].ID != "sync_report" || rep.Sources[1].Error == "" {
+		t.Fatalf("missing write error: %+v", rep)
+	}
+}
 
 func TestRenderConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "guardlab")

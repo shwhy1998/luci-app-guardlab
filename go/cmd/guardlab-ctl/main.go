@@ -94,10 +94,11 @@ func main() {
 	}
 }
 
-func loadConfig() config.Config {
+func mustLoadConfig() config.Config {
 	cfg, err := config.LoadFile(uciPath)
 	if err != nil {
-		return config.Default()
+		printErr("read GuardLab config failed")
+		os.Exit(1)
 	}
 	return cfg
 }
@@ -184,13 +185,31 @@ func openGeoDB() *geoip.DB {
 func cmdSync() {
 	unlock := acquireLock(runDir)
 	defer unlock()
-	cfg := loadConfig()
+	cfg := mustLoadConfig()
 	cacheDir := filepath.Join(dataDir, "feeds")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	rep := feeds.SyncAll(ctx, cacheDir, cfg.Feeds, cfg.CustomFeeds, cfg.GeoIPMode, cfg.GeoIPCountries, proxyAddr)
-	_ = feeds.SyncGeoIPDB(ctx, filepath.Join(dataDir, "Country.mmdb"), proxyAddr)
-	writeJSON(rep)
+	dbErr := feeds.SyncGeoIPDB(ctx, filepath.Join(dataDir, "Country.mmdb"), proxyAddr)
+	writeJSON(finishSync(dataDir, rep, dbErr))
+}
+
+func finishSync(dir string, rep feeds.SyncReport, dbErr error) feeds.SyncReport {
+	// A fresh file may have skipped download. Verify it before reporting success
+	// or offering it as a fallback. Never expose the underlying request URL.
+	_, openErr := geoip.Open(filepath.Join(dir, "Country.mmdb"))
+	db := feeds.SourceResult{ID: "mmdb", OK: dbErr == nil && openErr == nil}
+	if !db.OK {
+		db.Cached = openErr == nil
+		db.Error = "MMDB update or validation failed"
+		rep.OK = rep.OK && db.Cached
+	}
+	rep.Sources = append(rep.Sources, db)
+	if err := feeds.SaveSyncReport(filepath.Join(dir, "feeds"), rep); err != nil {
+		rep.OK = false
+		rep.Sources = append(rep.Sources, feeds.SourceResult{ID: "sync_report", Error: "cannot save sync report"})
+	}
+	return rep
 }
 
 func renderConfig(path string, apply bool) (config.Config, error) {
@@ -224,7 +243,7 @@ func cmdRender(apply bool) {
 	feedV4, feedV6 := feeds.LoadMergedFeeds(cacheDir, cfg.Feeds, cfg.CustomFeeds)
 	var geoV4, geoV6 []netip.Prefix
 	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
-		geoV4, geoV6 = feeds.LoadMergedGeoIP(cacheDir, cfg.GeoIPCountries)
+		geoV4, geoV6 = feeds.LoadGeoIPForPolicy(cacheDir, cfg.GeoIPCountries, cfg.GeoIPMode)
 	}
 
 	var dyn4, dyn6 []nft.DynamicEntry
@@ -394,7 +413,7 @@ func readCounters() (bool, map[string]counterStat) {
 }
 
 func cmdStatus() {
-	cfg := loadConfig()
+	cfg := mustLoadConfig()
 	active, counters := readCounters()
 	ifaces := resolveWanIfaces(cfg)
 	cacheDir := filepath.Join(dataDir, "feeds")

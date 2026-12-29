@@ -45,6 +45,49 @@ config guardlab 'main'
 	}
 }
 
+func TestParseUCISectionBoundaries(t *testing.T) {
+	for _, header := range []string{"config\tguardlab\t'main'", "config guardlab 'main'"} {
+		t.Run(header, func(t *testing.T) {
+			raw := header + "\noption enabled '1'\nlist feeds 'littlejake_all'\n" +
+				"config\tguardlab 'other'\noption enabled '0'\nlist feeds 'spamhaus_dropv6'\n"
+			cfg, err := ParseUCI(strings.NewReader(raw))
+			if err != nil || !cfg.Enabled || len(cfg.Feeds) != 1 || cfg.Feeds[0] != "littlejake_all" {
+				t.Fatalf("expected only main settings, got %+v, err=%v", cfg, err)
+			}
+		})
+	}
+}
+
+func TestParseUCIMissingMain(t *testing.T) {
+	for _, raw := range []string{"", "config guardlab 'other'", "config other 'main'"} {
+		if _, err := ParseUCI(strings.NewReader(raw)); err == nil || !strings.Contains(err.Error(), "main") {
+			t.Errorf("expected missing main error for %q, got %v", raw, err)
+		}
+	}
+}
+
+func TestParseUCIGeoIPCountries(t *testing.T) {
+	for _, mode := range []string{"allow", "block", "off"} {
+		for _, cc := range []string{"USA", "a1", "ſg", "é", "x", "A-"} {
+			raw := "config guardlab 'main'\nlist geoip_countries ' cn '\nlist geoip_countries '" + cc +
+				"'\noption geoip_mode '" + mode + "'\n"
+			cfg, err := ParseUCI(strings.NewReader(raw))
+			if mode == "off" {
+				if err != nil || len(cfg.GeoIPCountries) != 1 || cfg.GeoIPCountries[0] != "CN" {
+					t.Errorf("off should tolerate %q and keep CN: %+v, %v", cc, cfg, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "geoip_countries") {
+				t.Errorf("%s should reject %q, got %v", mode, cc, err)
+			}
+		}
+	}
+	raw := "config guardlab 'main'\noption geoip_mode 'allow'\nlist geoip_countries ' zZ '\nlist geoip_countries '  '\n"
+	cfg, err := ParseUCI(strings.NewReader(raw))
+	if err != nil || len(cfg.GeoIPCountries) != 1 || cfg.GeoIPCountries[0] != "ZZ" {
+		t.Fatalf("expected trimmed two-letter code, got %+v, err=%v", cfg, err)
+	}
+}
+
 func TestParseUCIEmptyFeeds(t *testing.T) {
 	raw := `
 config guardlab 'main'
