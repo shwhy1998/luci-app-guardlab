@@ -546,3 +546,76 @@ func TestAutoExemptSnapshotAndPortsEqual(t *testing.T) {
 		t.Fatal("expected different port slices to compare unequal")
 	}
 }
+
+func TestParseUbusInterfacePublicIPs(t *testing.T) {
+	raw := []byte(`{
+		"up": true,
+		"l3_device": "pppoe-wan",
+		"ipv4-address": [
+			{"address": "127.0.0.1", "mask": 8},
+			{"address": "10.0.0.2", "mask": 24},
+			{"address": "192.168.18.1", "mask": 24},
+			{"address": "100.64.1.2", "mask": 32},
+			{"address": "169.254.1.2", "mask": 16},
+			{"address": "203.0.113.5", "mask": 32},
+			{"address": "203.0.113.5", "mask": 32}
+		],
+		"ipv6-address": [
+			{"address": "::1", "mask": 128},
+			{"address": "fe80::1", "mask": 64},
+			{"address": "fd00::1", "mask": 64},
+			{"address": "::ffff:192.168.18.9", "mask": 128},
+			{"address": "::ffff:100.64.1.9", "mask": 128},
+			{"address": "::ffff:203.0.113.9", "mask": 128},
+			{"address": "2001:db8::10", "mask": 128}
+		]
+	}`)
+	got := parseUbusInterfacePublicIPs(raw)
+	var strs []string
+	for _, a := range got {
+		strs = append(strs, a.String())
+	}
+	want := []string{"203.0.113.5", "203.0.113.9", "2001:db8::10"}
+	if !reflect.DeepEqual(strs, want) {
+		t.Fatalf("parseUbusInterfacePublicIPs = %v, want %v", strs, want)
+	}
+
+	if got := parseUbusInterfacePublicIPs([]byte(`{"up": false, "ipv4-address": [{"address": "203.0.113.5"}]}`)); len(got) != 0 {
+		t.Fatalf("down interface should return empty, got %v", got)
+	}
+	if got := parseUbusInterfacePublicIPs([]byte(`{invalid`)); len(got) != 0 {
+		t.Fatalf("invalid json should return empty, got %v", got)
+	}
+}
+
+func TestParsePlainIPAddrShow(t *testing.T) {
+	raw := []byte(`5: pppoe-wan: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1492 qdisc fq_codel state UNKNOWN qlen 3
+    link/ppp
+    inet 203.0.113.5 peer 10.0.0.1/32 scope global pppoe-wan
+       valid_lft forever preferred_lft forever
+    inet 203.0.113.5/32 scope global pppoe-wan
+    inet 100.64.1.2/32 scope global pppoe-wan
+    inet 192.168.18.1/24 scope global br-lan
+    inet 127.0.0.1/8 scope host lo
+    inet 169.254.1.2/16 scope link eth0
+    inet6 2001:db8::10/128 scope global dynamic noprefixroute
+       valid_lft 86399sec preferred_lft 14399sec
+    inet6 fd00::1/64 scope global
+    inet6 fe80::1/64 scope link
+    inet6 ::1/128 scope host
+    inet6 ::ffff:192.168.18.9/128 scope global
+    inet6 ::ffff:203.0.113.9/128 scope global
+`)
+	got := parsePlainIPAddrShow(raw)
+	var strs []string
+	for _, a := range got {
+		strs = append(strs, a.String())
+	}
+	want := []string{"203.0.113.5", "203.0.113.9", "2001:db8::10"}
+	if !reflect.DeepEqual(strs, want) {
+		t.Fatalf("parsePlainIPAddrShow = %v, want %v", strs, want)
+	}
+	if got := parsePlainIPAddrShow(nil); len(got) != 0 {
+		t.Fatalf("empty input should return empty, got %v", got)
+	}
+}

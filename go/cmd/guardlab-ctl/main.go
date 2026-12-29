@@ -230,28 +230,145 @@ func detectWanIfaces() []string {
 	return out
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 func detectWanPublicIPs() []netip.Addr {
-	var ifaces []string
-	if cfg, err := config.LoadFile(uciPath); err == nil && len(cfg.WanIfaces) > 0 {
-		ifaces = cfg.WanIfaces
-	} else {
-		ifaces = detectWanIfaces()
-	}
-	if len(ifaces) == 0 {
-		return nil
-	}
 	seen := make(map[netip.Addr]bool)
 	var out []netip.Addr
-	for _, ifc := range ifaces {
-		raw, err := exec.Command("ip", "-j", "addr", "show", "dev", ifc).Output()
-		if err != nil {
-			continue
-		}
-		for _, a := range parsePublicIPsFromJSON(raw) {
+	add := func(addrs []netip.Addr) {
+		for _, a := range addrs {
 			if !seen[a] {
 				seen[a] = true
 				out = append(out, a)
 			}
+		}
+	}
+
+	var ubusIfaces []string
+	seenIface := make(map[string]bool)
+	addIface := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && s != "lo" && !strings.HasPrefix(s, "tun") && !seenIface[s] {
+			seenIface[s] = true
+			ubusIfaces = append(ubusIfaces, s)
+		}
+	}
+
+	for _, netName := range []string{"wan", "wan6"} {
+		raw, err := exec.Command("ubus", "call", "network.interface."+netName, "status").Output()
+		if err != nil {
+			continue
+		}
+		add(parseUbusInterfacePublicIPs(raw))
+		var st struct {
+			Up       bool   `json:"up"`
+			L3Device string `json:"l3_device"`
+			Device   string `json:"device"`
+		}
+		if json.Unmarshal(raw, &st) == nil && st.Up {
+			if st.L3Device != "" {
+				addIface(st.L3Device)
+			} else if st.Device != "" {
+				addIface(st.Device)
+			}
+		}
+	}
+
+	var ifaces []string
+	if cfg, err := config.LoadFile(uciPath); err == nil && len(cfg.WanIfaces) > 0 {
+		ifaces = cfg.WanIfaces
+	} else if len(ubusIfaces) > 0 {
+		sort.Strings(ubusIfaces)
+		ifaces = ubusIfaces
+	} else {
+		ifaces = detectWanIfaces()
+	}
+
+	for _, ifc := range ifaces {
+		if raw, err := exec.Command("ip", "-j", "addr", "show", "dev", ifc).Output(); err == nil && json.Valid(raw) {
+			add(parsePublicIPsFromJSON(raw))
+			continue
+		}
+		if raw, err := exec.Command("ip", "addr", "show", "dev", ifc).Output(); err == nil {
+			add(parsePlainIPAddrShow(raw))
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
+}
+
+func parseUbusInterfacePublicIPs(raw []byte) []netip.Addr {
+	var st struct {
+		Up          *bool `json:"up"`
+		IPv4Address []struct {
+			Address string `json:"address"`
+		} `json:"ipv4-address"`
+		IPv6Address []struct {
+			Address string `json:"address"`
+		} `json:"ipv6-address"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil
+	}
+	if st.Up != nil && !*st.Up {
+		return nil
+	}
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	addAddr := func(rawAddr string) {
+		addr, err := parseCleanIP(rawAddr)
+		if err != nil || isNonPublicAddr(addr) {
+			return
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	for _, item := range st.IPv4Address {
+		addAddr(item.Address)
+	}
+	for _, item := range st.IPv6Address {
+		addAddr(item.Address)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
+}
+
+func parsePlainIPAddrShow(raw []byte) []netip.Addr {
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || (fields[0] != "inet" && fields[0] != "inet6") {
+			continue
+		}
+		scope := ""
+		for i := 2; i < len(fields)-1; i++ {
+			if fields[i] == "scope" {
+				scope = fields[i+1]
+				break
+			}
+		}
+		if scope == "host" || scope == "link" {
+			continue
+		}
+		rawAddr := fields[1]
+		if slash := strings.IndexByte(rawAddr, '/'); slash >= 0 {
+			rawAddr = rawAddr[:slash]
+		}
+		addr, err := parseCleanIP(rawAddr)
+		if err != nil || isNonPublicAddr(addr) {
+			continue
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -299,6 +416,7 @@ func parsePublicIPsFromJSON(raw []byte) []netip.Addr {
 func isNonPublicAddr(addr netip.Addr) bool {
 	return addr.IsLoopback() ||
 		addr.IsPrivate() ||
+		cgnatPrefix.Contains(addr) ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
