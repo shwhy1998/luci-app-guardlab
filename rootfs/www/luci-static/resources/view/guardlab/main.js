@@ -1,11 +1,14 @@
 'use strict';
 'require view';
-'require form';
 'require uci';
 'require ui';
 'require rpc';
 'require poll';
 'require dom';
+'require guardlab.tab-luci-entry as tabLuciEntry';
+'require guardlab.tab-sites as tabSites';
+'require guardlab.tab-firewall as tabFirewall';
+'require guardlab.tab-dynamic as tabDynamic';
 
 var callStatus = rpc.declare({
 	object: 'luci.guardlab',
@@ -22,7 +25,7 @@ var callDynamicList = rpc.declare({
 var callLogs = rpc.declare({
 	object: 'luci.guardlab',
 	method: 'logs',
-	params: [ 'limit' ],
+	params: [ 'limit', 'source' ],
 	expect: {}
 });
 
@@ -36,6 +39,13 @@ var callServiceAction = rpc.declare({
 	object: 'luci.guardlab',
 	method: 'service_action',
 	params: [ 'action' ],
+	expect: {}
+});
+
+var callBan = rpc.declare({
+	object: 'luci.guardlab',
+	method: 'ban',
+	params: [ 'ip', 'timeout' ],
 	expect: {}
 });
 
@@ -53,9 +63,46 @@ var callBanPermanent = rpc.declare({
 	expect: {}
 });
 
+var callNginxApply = rpc.declare({
+	object: 'luci.guardlab',
+	method: 'nginx_apply',
+	expect: {}
+});
+
+var callLuciEntryGet = rpc.declare({
+	object: 'luci.guardlab',
+	method: 'luci_entry_get',
+	expect: {}
+});
+
+var callLuciEntrySet = rpc.declare({
+	object: 'luci.guardlab',
+	method: 'luci_entry_set',
+	params: [
+		'listen_ip',
+		'ipv6',
+		'http_enabled',
+		'http_port',
+		'https_enabled',
+		'https_port',
+		'cert_path',
+		'key_path',
+		'redirect_https',
+		'lan_only'
+	],
+	expect: {}
+});
+
+var callListCerts = rpc.declare({
+	object: 'luci.guardlab',
+	method: 'list_certs',
+	expect: {}
+});
+
 var REASON_LABELS = {
 	block: '永久黑名单',
 	dynamic: '动态封禁',
+	nginx: 'Nginx 联动',
 	feed: '威胁情报订阅',
 	geo: 'GeoIP 区域过滤',
 	scan: '防扫描触发'
@@ -73,6 +120,15 @@ function fmtBytes(n) {
 
 function fmtNum(n) {
 	return Number(n || 0).toLocaleString('en-US');
+}
+
+function fmtEpoch(sec) {
+	sec = Number(sec || 0);
+	if (sec <= 0) return '-';
+	var d = new Date(sec * 1000);
+	var pad = function(v) { return v < 10 ? '0' + v : String(v); };
+	return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+		pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 
 function syncSummary(report) {
@@ -93,15 +149,15 @@ function syncSummary(report) {
 	return { text: parts.join('，'), warning: sources.some(function(s) { return s.cached; }) };
 }
 
-function fmtTimeout(sec) {
-	sec = Number(sec || 0);
-	if (sec <= 0) return '-';
-	var h = Math.floor(sec / 3600);
-	var m = Math.floor((sec % 3600) / 60);
-	var s = sec % 60;
-	if (h > 0) return h + ' 小时 ' + m + ' 分';
-	if (m > 0) return m + ' 分 ' + s + ' 秒';
-	return s + ' 秒';
+function formatLuciEntrySummary(entry) {
+	if (!entry) return '未知';
+	var parts = [];
+	if (entry.http_enabled) parts.push('HTTP:' + (entry.http_port || 80));
+	if (entry.https_enabled) parts.push('HTTPS:' + (entry.https_port || 443));
+	if (entry.redirect_https && entry.http_enabled && entry.https_enabled)
+		parts.push('HTTP→HTTPS');
+	parts.push(entry.lan_only === false ? '非仅局域网' : '仅局域网');
+	return parts.length ? parts.join(' · ') : '未启用';
 }
 
 function kvRow(label, content) {
@@ -119,34 +175,208 @@ function stripNestedMapStyle(node) {
 	return node;
 }
 
+function formatLogsText(logData, source) {
+	logData = logData || {};
+	var lines = [];
+
+	if (source === 'all' || source === 'firewall') {
+		var byReason = Array.isArray(logData.by_reason) ? logData.by_reason : [];
+		var byCountry = Array.isArray(logData.by_country) ? logData.by_country : [];
+		var byPort = Array.isArray(logData.by_port) ? logData.by_port : [];
+		lines.push('=== 防火墙拦截汇总（采样 ' + fmtNum(logData.total_events || 0) + ' 次，独立 IP ' + fmtNum(logData.unique_ips || 0) + ' 个）===');
+		if (!byReason.length && !byCountry.length && !byPort.length) {
+			lines.push('暂无防火墙采样日志。');
+		} else {
+			if (byReason.length) {
+				lines.push('[按规则]');
+				byReason.forEach(function(r) {
+					lines.push('  ' + (REASON_LABELS[r.reason] || r.reason) + ' | 采样 ' + fmtNum(r.count) + ' | 独立 IP ' + fmtNum(r.unique_ips) + ' | 最近 ' + (r.last_time || '-'));
+				});
+			}
+			if (byCountry.length) {
+				lines.push('[来源地区 Top 15]');
+				byCountry.forEach(function(c) {
+					lines.push('  ' + (c.country || '未知') + ' | 采样 ' + fmtNum(c.count) + ' | 独立 IP ' + fmtNum(c.unique_ips) + ' | 最近 ' + (c.last_time || '-'));
+				});
+			}
+			if (byPort.length) {
+				lines.push('[目标端口 Top 15]');
+				byPort.forEach(function(p) {
+					lines.push('  ' + (p.proto || '-') + '/' + (p.port || '-') + ' | 采样 ' + fmtNum(p.count) + ' | 独立 IP ' + fmtNum(p.unique_ips) + ' | 最近 ' + (p.last_time || '-'));
+				});
+			}
+		}
+	}
+
+	if (source === 'all' || source === 'nginx') {
+		var events = Array.isArray(logData.nginx_events) ? logData.nginx_events : [];
+		if (lines.length) lines.push('');
+		lines.push('=== Nginx 安全事件（' + events.length + ' 条）===');
+		if (!events.length) {
+			lines.push('暂无 Nginx 安全事件。');
+		} else {
+			events.forEach(function(ev) {
+				var bits = [
+					'[' + (ev.time || '-') + ']',
+					ev.ip || '-',
+					(ev.host || '-') + (ev.port ? (':' + ev.port) : ''),
+					ev.status || 0,
+					(ev.method || '-') + ' ' + (ev.uri || '/')
+				];
+				if (ev.probe) bits.push('probe=1');
+				if (ev.limit) bits.push('limit=' + ev.limit);
+				if (ev.action) bits.push('action=' + ev.action);
+				if (ev.reason) bits.push('reason=' + ev.reason);
+				lines.push(bits.join(' '));
+			});
+		}
+	}
+
+	if (source === 'all' || source === 'linkage') {
+		var bans = Array.isArray(logData.linkage_bans) ? logData.linkage_bans : [];
+		if (lines.length) lines.push('');
+		lines.push('=== 联动封禁记录（' + bans.length + ' 条）===');
+		if (!bans.length) {
+			lines.push('暂无联动封禁记录。');
+		} else {
+			bans.forEach(function(b) {
+				var bits = [
+					'[' + (b.time || '-') + ']',
+					b.ip || '-',
+					(b.host || '-') + (b.port ? (':' + b.port) : ''),
+					'reason=' + (b.reason || '-'),
+					'expires=' + fmtEpoch(b.expires_at)
+				];
+				if (b.monitor_only) bits.push('[仅观察]');
+				lines.push(bits.join(' '));
+			});
+		}
+	}
+
+	return lines.join('\n');
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('guardlab'),
 			callStatus().catch(function() { return {}; }),
 			callDynamicList().catch(function() { return []; }),
-			callLogs(200).catch(function() { return {}; })
+			callLogs(200, 'all').catch(function() { return {}; }),
+			callLuciEntryGet().catch(function() { return { ok: false }; }),
+			callListCerts().catch(function() { return { ok: false, certs: [] }; })
 		]);
+	},
+
+	_saveMapsForApply: function() {
+		var maps = this._maps || [];
+		var siteIDs = {};
+		uci.sections('guardlab', 'site').forEach(function(sec) {
+			siteIDs[sec['.name']] = true;
+		});
+
+		return maps.reduce(function(p, m) {
+			return p.then(function() {
+				if (typeof m.checkDepends === 'function') m.checkDepends();
+				return m.parse();
+			});
+		}, Promise.resolve()).then(function() {
+			uci.sections('guardlab', 'site').forEach(function(sec) {
+				siteIDs[sec['.name']] = true;
+			});
+			return uci.save();
+		}).then(function() {
+			return uci.changes();
+		}).then(function(staged) {
+			var list = (staged && Array.isArray(staged.guardlab)) ? staged.guardlab : [];
+			var flags = {
+				any: list.length > 0,
+				firewall: false,
+				sites: false,
+				linkage: false
+			};
+			list.forEach(function(entry) {
+				if (!Array.isArray(entry) || !entry.length) return;
+				var op = entry[0];
+				var sid = entry[1];
+				var opt = entry[2];
+				if (sid === 'main') {
+					flags.firewall = true;
+				} else if (sid === 'linkage') {
+					flags.linkage = true;
+				} else if (siteIDs[sid] || (op === 'add' && opt === 'site') || op === 'order') {
+					flags.sites = true;
+				}
+			});
+			return ui.changes.init().then(function() { return flags; });
+		});
 	},
 
 	handleSave: function(ev) {
 		var maps = this._maps || [];
 		return maps.reduce(function(p, m) {
-			return p.then(function() { return m.save(null, true); });
-		}, Promise.resolve());
+			return p.then(function() {
+				if (typeof m.checkDepends === 'function') m.checkDepends();
+				return m.parse();
+			});
+		}, Promise.resolve()).then(function() {
+			return uci.save();
+		}).then(function() {
+			return ui.changes.init();
+		}).then(function() {
+			return uci.load('guardlab');
+		}).then(function() {
+			return maps.reduce(function(p, m) {
+				return p.then(function() { return m.renderContents(); });
+			}, Promise.resolve());
+		});
 	},
 
 	handleSaveApply: function(ev, mode) {
 		var self = this;
-		return this.handleSave(ev).then(function() {
+		var flags;
+		return this._saveMapsForApply().then(function(f) {
+			flags = f;
 			return ui.changes.apply(mode == '0');
 		}).then(function() {
-			return callServiceAction('reload').then(function(res) {
-				if (!res || !res.ok)
-					ui.addNotification(null, E('p', '配置已保存，但 GuardLab 重载失败，请检查服务状态。'), 'danger');
-			}, function() {
-				ui.addNotification(null, E('p', '配置已保存，但无法确认 GuardLab 重载结果，请检查服务状态。'), 'danger');
-			});
+			var chain = Promise.resolve();
+			var reloadFailed = false;
+
+			if (flags.firewall || flags.linkage) {
+				chain = chain.then(function() {
+					return callServiceAction('reload').then(function(res) {
+						if (!res || !res.ok) {
+							reloadFailed = true;
+							ui.addNotification(null, E('p', '配置已保存，但 GuardLab 重载失败：' + ((res && (res.error || res.output)) || '请检查服务状态。')), 'danger');
+						}
+					}, function() {
+						reloadFailed = true;
+						ui.addNotification(null, E('p', '配置已保存，但无法确认 GuardLab 重载结果，请检查服务状态。'), 'danger');
+					});
+				});
+			}
+
+			if (flags.sites || flags.linkage) {
+				chain = chain.then(function() {
+					return callNginxApply().then(function(res) {
+						if (!res || !res.ok) {
+							ui.addNotification(null, E('p', '配置草稿已保存，但 Nginx 应用失败：' + ((res && res.error) || '未知错误')), 'danger');
+						} else if (res.firewall_error) {
+							ui.addNotification(null, E('p', 'Nginx 配置已生效，但防火墙自动豁免同步失败：' + res.firewall_error), 'warning');
+						} else if (!reloadFailed) {
+							ui.addNotification(null, E('p', '配置已保存，Nginx 反代规则已应用。'), 'info');
+						}
+					}, function(err) {
+						ui.addNotification(null, E('p', '配置草稿已保存，但无法确认 Nginx 应用结果：' + String(err)), 'danger');
+					});
+				});
+			} else if (flags.firewall && !reloadFailed) {
+				chain = chain.then(function() {
+					ui.addNotification(null, E('p', '防火墙护栏配置已保存并重载。'), 'info');
+				});
+			}
+
+			return chain;
 		}).then(function() {
 			if (self._refresh) return self._refresh();
 		});
@@ -161,21 +391,71 @@ return view.extend({
 
 	render: function(data) {
 		var self = this;
-		var statusBox = E('div');
-		var dynBox = E('div');
-		var logBox = E('div');
-		var busy = false;
-		var dynPage = 1;
-		var DYN_PAGE_SIZE = 10;
 		var lastStatus = data[1] || {};
 		var lastDyn = Array.isArray(data[2]) ? data[2] : [];
 		var lastLogs = data[3] || {};
+		var initialEntry = data[4] || { ok: false };
+		var certRes = data[5] || {};
+		var initialCerts = Array.isArray(certRes.certs) ? certRes.certs : [];
+
+		var busy = false;
+		var logSource = 'all';
+		var pollTick = 0;
+
+		var overviewErrBox = E('div', { 'class': 'alert-message danger', style: 'display:none;' });
+		var statusBox = E('div');
+		var logStatsBox = E('div');
+		var logTextarea = E('textarea', {
+			readonly: 'readonly',
+			rows: '20',
+			style: 'width:100%;font-family:monospace;font-size:12px;box-sizing:border-box;resize:vertical;'
+		});
+		var logSourceSelect = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { value: 'all' }, '全部'),
+			E('option', { value: 'firewall' }, '防火墙'),
+			E('option', { value: 'nginx' }, 'Nginx 安全事件'),
+			E('option', { value: 'linkage' }, '联动封禁记录')
+		]);
+		var logRefreshBtn = E('button', {
+			type: 'button',
+			'class': 'cbi-button cbi-button-neutral',
+			click: function() { refreshLogsOnly(); }
+		}, '刷新日志');
 
 		function syncFooterVisibility(activeTab) {
 			window.requestAnimationFrame(function() {
 				var actions = document.querySelector('.cbi-page-actions');
 				if (actions)
-					actions.style.display = (activeTab === 'policy' || activeTab === 'lists') ? '' : 'none';
+					actions.style.display = (activeTab === 'sites' || activeTab === 'firewall' || activeTab === 'dynamic') ? '' : 'none';
+			});
+		}
+
+		function setActionButtonsDisabled(disabled) {
+			syncBtn.disabled = disabled;
+			reloadNginxBtn.disabled = disabled;
+			reloadFwBtn.disabled = disabled;
+		}
+
+		function runNginxApplyAction() {
+			if (busy) return Promise.resolve();
+			busy = true;
+			setActionButtonsDisabled(true);
+			reloadNginxBtn.textContent = '重载中…';
+			return callNginxApply().then(function(res) {
+				if (!res || !res.ok) {
+					ui.addNotification(null, E('p', 'Nginx 重载失败：' + ((res && res.error) || '未知错误')), 'danger');
+				} else if (res.firewall_error) {
+					ui.addNotification(null, E('p', 'Nginx 配置已生效，但防火墙自动豁免同步失败：' + res.firewall_error), 'warning');
+				} else {
+					ui.addNotification(null, E('p', 'Nginx 反代配置已应用并重载。'), 'info');
+				}
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', 'Nginx 重载异常：' + String(err)), 'danger');
+			}).finally(function() {
+				busy = false;
+				setActionButtonsDisabled(false);
+				reloadNginxBtn.textContent = '重载 Nginx';
+				refreshAll();
 			});
 		}
 
@@ -185,8 +465,7 @@ return view.extend({
 			click: function() {
 				if (busy) return;
 				busy = true;
-				syncBtn.disabled = true;
-				reloadBtn.disabled = true;
+				setActionButtonsDisabled(true);
 				syncBtn.textContent = '同步中…';
 				callSyncAndApply().then(function(res) {
 					var summary = syncSummary(res && res.sync);
@@ -201,55 +480,82 @@ return view.extend({
 					ui.addNotification(null, E('p', '未能获取同步结果，请检查上次同步记录和服务状态。'), 'danger');
 				}).finally(function() {
 					busy = false;
-					syncBtn.disabled = false;
-					reloadBtn.disabled = false;
+					setActionButtonsDisabled(false);
 					syncBtn.textContent = '立即同步并应用';
 					refreshAll();
 				});
 			}
 		}, '立即同步并应用');
 
-		var reloadBtn = E('button', {
+		var reloadNginxBtn = E('button', {
+			type: 'button',
+			'class': 'cbi-button cbi-button-neutral',
+			click: runNginxApplyAction
+		}, '重载 Nginx');
+
+		var reloadFwBtn = E('button', {
 			type: 'button',
 			'class': 'cbi-button cbi-button-neutral',
 			click: function() {
 				if (busy) return;
 				busy = true;
-				syncBtn.disabled = true;
-				reloadBtn.disabled = true;
-				reloadBtn.textContent = '重载中…';
+				setActionButtonsDisabled(true);
+				reloadFwBtn.textContent = '重载中…';
 				callServiceAction('reload').then(function(res) {
 					if (res && res.ok)
-						ui.addNotification(null, E('p', '防火墙规则已重载。'), 'info');
+						ui.addNotification(null, E('p', '防火墙规则与守护进程已重载。'), 'info');
 					else
 						ui.addNotification(null, E('p', '重载失败：' + ((res && (res.error || res.output)) || '未知错误')), 'danger');
 				}).catch(function(err) {
 					ui.addNotification(null, E('p', '重载失败：' + String(err)), 'danger');
 				}).finally(function() {
 					busy = false;
-					syncBtn.disabled = false;
-					reloadBtn.disabled = false;
-					reloadBtn.textContent = '重载规则';
+					setActionButtonsDisabled(false);
+					reloadFwBtn.textContent = '重载防火墙';
 					refreshAll();
 				});
 			}
-		}, '重载规则');
+		}, '重载防火墙');
+
+		function renderOverviewErrorBanner(errObj) {
+			if (!errObj || !errObj.message) {
+				overviewErrBox.style.display = 'none';
+				dom.content(overviewErrBox, []);
+				return;
+			}
+			var meta = [];
+			if (errObj.stage) meta.push('阶段: ' + errObj.stage);
+			if (errObj.time) meta.push('时间: ' + errObj.time);
+			overviewErrBox.style.display = '';
+			dom.content(overviewErrBox, [
+				E('p', {}, [
+					E('strong', {}, '最近一次 Nginx 应用失败：'),
+					document.createTextNode(errObj.message)
+				]),
+				meta.length ? E('p', { style: 'margin-bottom:0;' + MONO_STYLE }, meta.join(' · ')) : ''
+			]);
+		}
 
 		function renderStatus(st) {
 			st = st || {};
 			lastStatus = st;
+			renderOverviewErrorBanner(st.nginx_last_error || (st.nginx && st.nginx.last_error) || null);
+			if (sitesPanel)
+				sitesPanel.updateErrorBanner(st.nginx_last_error || (st.nginx && st.nginx.last_error) || null);
+
 			if (!st.ok) {
 				var error = st.error === 'read GuardLab config failed'
-					? 'GuardLab 配置读取失败，请检查防护策略设置。'
+					? 'GuardLab 配置读取失败，请检查防火墙护栏设置。'
 					: 'GuardLab 状态读取失败，请稍后重试。';
 				dom.content(statusBox, [ E('p', { role: 'alert' }, error) ]);
 				return;
 			}
-			var stats = st.stats || {};
-			var statusBadge = st.active
-				? E('strong', { style: 'color:#15803d;' }, '运行中')
-				: E('strong', { style: 'color:#b91c1c;' }, st.enabled ? '未生效' : '已停用');
 
+			var stats = st.stats || {};
+			var nginx = st.nginx || {};
+			var linkage = st.linkage || {};
+
+			var fwText = st.active ? '运行中' : (st.enabled ? '未生效' : '已停用');
 			var ifaces = (Array.isArray(st.wan_ifaces) && st.wan_ifaces.length)
 				? st.wan_ifaces.join(', ')
 				: '未检测到 WAN 接口';
@@ -263,127 +569,62 @@ return view.extend({
 				if (st.geo_v4 === 0) missing.push('IPv4');
 				if (st.geo_v6 === 0) missing.push('IPv6');
 				if (missing.length)
-					ruleParts.push(missing.join(' 和 ') + ' 未启用地区限制，请检查所选地区的缓存是否完整');
+					ruleParts.push(missing.join(' 和 ') + ' 未启用地区限制，请检查所选地区缓存');
 			}
 			var allowTotal = (st.allow_v4 || 0) + (st.allow_v6 || 0);
 			var blockTotal = (st.block_v4 || 0) + (st.block_v6 || 0);
 			if (allowTotal > 0 || blockTotal > 0)
 				ruleParts.push('白/黑名单 ' + allowTotal + ' / ' + blockTotal);
 
+			var nginxText = nginx.running ? '运行中' : '未运行';
+			var siteSummary = '已启用站点 ' + fmtNum(nginx.enabled_sites || 0) + ' / ' + fmtNum(nginx.total_sites || 0);
+			var luciSummary = formatLuciEntrySummary(nginx.luci_entry);
+
+			var linkState = !linkage.enabled ? '已停用' : (linkage.running ? '运行中' : '未运行');
+			var linkParts = [ linkState ];
+			if (linkage.monitor_only)
+				linkParts.push('仅观察模式（防火墙未启用）');
+			else if (linkage.running && linkage.enabled)
+				linkParts.push('主动封禁模式');
+			var linkStats = '收包 ' + fmtNum(linkage.received || 0) +
+				' · 豁免 ' + fmtNum(linkage.exempted || 0) +
+				' · 封禁 ' + fmtNum(linkage.triggered || 0) +
+				' · 观察 ' + fmtNum(linkage.monitor_bans || 0) +
+				' · 追踪 ' + fmtNum(linkage.tracked_ips || 0) + ' IP';
+
+			var autoPorts = Array.isArray(st.auto_exempt_ports) ? st.auto_exempt_ports :
+				(Array.isArray(nginx.auto_exempt_ports) ? nginx.auto_exempt_ports : []);
+			var autoPortText = autoPorts.length ? ('TCP ' + autoPorts.join(', ')) : '无';
+
 			var syncText = '尚未同步';
-			if (st.last_sync && st.last_sync.time) {
+			if (st.last_sync && st.last_sync.time)
 				syncText = st.last_sync.time + '（' + syncSummary(st.last_sync).text + '）';
-			}
 
 			var rows = [
-				kvRow('服务状态', [ statusBadge, document.createTextNode(' · v' + (st.version || '0.1.4')) ]),
-				kvRow('监控接口', E('span', { style: MONO_STYLE }, ifaces)),
+				kvRow('防火墙护栏', [
+					E('strong', {}, fwText),
+					document.createTextNode(' · v' + (st.version || '2.0.0') + ' · 接口：' + ifaces)
+				]),
 				kvRow('规则规模', ruleParts.join(' · ')),
-				kvRow('累计拦截', fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) + '）· 动态封禁 ' + (st.dynamic_count || 0) + ' 个 IP'),
+				kvRow('累计拦截', E('span', { style: MONO_STYLE },
+					fmtNum(stats.total_dropped_packets || 0) + ' 包（' + fmtBytes(stats.total_dropped_bytes || 0) +
+					'）· 动态封禁 ' + fmtNum(st.dynamic_count || 0) + ' 个 IP · Nginx 联动 ' + fmtNum(stats.nginx_packets || 0) + ' 包')),
+				kvRow('Nginx 反代', [
+					E('strong', {}, nginxText),
+					document.createTextNode(' · ' + siteSummary + ' · LuCI 入口：' + luciSummary)
+				]),
+				kvRow('联动守护', [
+					E('strong', {}, linkParts.join(' · ')),
+					E('div', { 'class': 'cbi-value-description', style: MONO_STYLE }, linkStats)
+				]),
+				kvRow('自动豁免端口', E('span', { style: MONO_STYLE }, autoPortText)),
 				kvRow('上次同步', E('span', { style: MONO_STYLE }, syncText)),
-				kvRow('快捷操作', E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;' }, [ syncBtn, reloadBtn ]))
+				kvRow('快捷操作', E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;' }, [
+					syncBtn, reloadNginxBtn, reloadFwBtn
+				]))
 			];
 
 			dom.content(statusBox, [ E('table', { 'class': 'table' }, rows) ]);
-		}
-
-		function renderDynamic(entries) {
-			entries = Array.isArray(entries) ? entries : [];
-			lastDyn = entries;
-			var totalPages = Math.max(1, Math.ceil(entries.length / DYN_PAGE_SIZE));
-			if (dynPage > totalPages) dynPage = totalPages;
-			var start = (dynPage - 1) * DYN_PAGE_SIZE;
-			var slice = entries.slice(start, start + DYN_PAGE_SIZE);
-
-			var title = E('h3', { style: 'margin-top:0;' }, '动态封禁（' + entries.length + '）');
-			if (!entries.length) {
-				dom.content(dynBox, [ title, E('p', { style: 'color:#666;' }, '当前无动态封禁记录。') ]);
-				return;
-			}
-
-			var tbl = E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', { 'class': 'th' }, '源 IP'),
-					E('th', { 'class': 'th' }, '地区'),
-					E('th', { 'class': 'th' }, '协议族'),
-					E('th', { 'class': 'th' }, '剩余时长'),
-					E('th', { 'class': 'th right' }, '操作')
-				])
-			].concat(slice.map(function(item) {
-				var unbanBtn = E('button', {
-					type: 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					click: function() {
-						unbanBtn.disabled = true;
-						permBtn.disabled = true;
-						callUnban(item.ip).then(function(res) {
-							if (res && res.ok)
-								ui.addNotification(null, E('p', '已解封 ' + item.ip), 'info');
-							else
-								ui.addNotification(null, E('p', '解封失败：' + ((res && res.error) || '未知错误')), 'danger');
-							return refreshAll();
-						}).catch(function(err) {
-							ui.addNotification(null, E('p', '解封异常：' + String(err)), 'danger');
-							unbanBtn.disabled = false;
-							permBtn.disabled = false;
-						});
-					}
-				}, '解封');
-
-				var permBtn = E('button', {
-					type: 'button',
-					'class': 'cbi-button cbi-button-remove',
-					style: 'margin-left:6px;',
-					click: function() {
-						unbanBtn.disabled = true;
-						permBtn.disabled = true;
-						callBanPermanent(item.ip).then(function(res) {
-							if (res && res.ok && res.warning)
-								ui.addNotification(null, E('p', res.warning), 'warning');
-							else if (res && res.ok)
-								ui.addNotification(null, E('p', '已将 ' + item.ip + ' 加入永久黑名单'), 'info');
-							else
-								ui.addNotification(null, E('p', '拉黑失败：' + ((res && res.error) || '未知错误')), 'danger');
-							return refreshAll();
-						}).catch(function(err) {
-							ui.addNotification(null, E('p', '拉黑异常：' + String(err)), 'danger');
-							unbanBtn.disabled = false;
-							permBtn.disabled = false;
-						});
-					}
-				}, '永久拉黑');
-
-				return E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td', style: MONO_STYLE }, item.ip),
-					E('td', { 'class': 'td' }, item.country || '未知'),
-					E('td', { 'class': 'td' }, item.family === 'ipv6' ? 'IPv6' : 'IPv4'),
-					E('td', { 'class': 'td', style: 'font-variant-numeric:tabular-nums;' }, fmtTimeout(item.expires_sec)),
-					E('td', { 'class': 'td right' }, [ unbanBtn, permBtn ])
-				]);
-			})));
-
-			var children = [ title, tbl ];
-			if (totalPages > 1) {
-				var prevBtn = E('button', {
-					type: 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					disabled: dynPage <= 1 ? 'disabled' : null,
-					click: function() { if (dynPage > 1) { dynPage--; renderDynamic(lastDyn); } }
-				}, '上一页');
-				var nextBtn = E('button', {
-					type: 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					disabled: dynPage >= totalPages ? 'disabled' : null,
-					click: function() { if (dynPage < totalPages) { dynPage++; renderDynamic(lastDyn); } }
-				}, '下一页');
-				children.push(E('div', { style: 'margin-top:10px;display:flex;align-items:center;gap:10px;' }, [
-					prevBtn,
-					E('span', { style: 'font-variant-numeric:tabular-nums;' }, '第 ' + dynPage + ' / ' + totalPages + ' 页'),
-					nextBtn
-				]));
-			}
-
-			dom.content(dynBox, children);
 		}
 
 		function renderLogs(logData, st) {
@@ -392,301 +633,216 @@ return view.extend({
 			st = st || lastStatus || {};
 			var stats = st.stats || {};
 
-			var reasonMap = {};
-			(Array.isArray(logData.by_reason) ? logData.by_reason : []).forEach(function(r) {
-				reasonMap[r.reason] = r;
+			var counterTable = E('table', { 'class': 'table', style: 'margin-bottom:10px;' }, [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, '威胁源'),
+					E('th', { 'class': 'th' }, 'GeoIP'),
+					E('th', { 'class': 'th' }, '防扫'),
+					E('th', { 'class': 'th' }, '动态封禁'),
+					E('th', { 'class': 'th' }, 'Nginx 联动'),
+					E('th', { 'class': 'th' }, '永久黑名单'),
+					E('th', { 'class': 'th' }, '采样事件 / IP')
+				]),
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.feed_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.geo_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.scan_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.dynamic_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.nginx_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(stats.block_packets || 0) : '—'),
+					E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(logData.total_events || 0) + ' / ' + fmtNum(logData.unique_ips || 0))
+				])
+			]);
+			dom.content(logStatsBox, [ counterTable ]);
+			logTextarea.value = formatLogsText(logData, logSource);
+		}
+
+		function refreshLogsOnly() {
+			return Promise.all([
+				callLogs(200, logSource).catch(function() { return {}; }),
+				callStatus().catch(function() { return lastStatus; })
+			]).then(function(res) {
+				renderStatus(res[1]);
+				renderLogs(res[0], res[1]);
 			});
-
-			var ruleRows = [
-				{ key: 'feed', pkts: stats.feed_packets || 0 },
-				{ key: 'geo', pkts: stats.geo_packets || 0 },
-				{ key: 'scan', pkts: stats.scan_packets || 0 },
-				{ key: 'dynamic', pkts: stats.dynamic_packets || 0 },
-				{ key: 'block', pkts: stats.block_packets || 0 }
-			];
-
-			var ruleSection = E('div', { 'class': 'cbi-section', style: 'margin-top:0;margin-bottom:20px;' }, [
-				E('h3', { style: 'margin-top:0;' }, '按规则分类'),
-				E('div', { 'class': 'cbi-section-descr' }, '内核计数器实时累加；日志采样 ' + fmtNum(logData.total_events || 0) + ' 次，涉及 ' + fmtNum(logData.unique_ips || 0) + ' 个独立源 IP。'),
-				E('table', { 'class': 'table' }, [
-					E('tr', { 'class': 'tr table-titles' }, [
-						E('th', { 'class': 'th' }, '触发规则'),
-						E('th', { 'class': 'th' }, '内核拦截包数'),
-						E('th', { 'class': 'th' }, '采样次数'),
-						E('th', { 'class': 'th' }, '独立 IP'),
-						E('th', { 'class': 'th' }, '最近命中')
-					])
-				].concat(ruleRows.map(function(row) {
-					var m = reasonMap[row.key] || {};
-					return E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td' }, REASON_LABELS[row.key] || row.key),
-						E('td', { 'class': 'td', style: MONO_STYLE }, st.ok ? fmtNum(row.pkts) : '—'),
-						E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(m.count || 0)),
-						E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(m.unique_ips || 0)),
-						E('td', { 'class': 'td', style: MONO_STYLE }, m.last_time || '-')
-					]);
-				})))
-			]);
-
-			var countries = Array.isArray(logData.by_country) ? logData.by_country : [];
-			var countrySection = E('div', { 'class': 'cbi-section', style: 'margin-bottom:20px;' }, [
-				E('h3', {}, '来源地区排行（Top 15）'),
-				!countries.length
-					? E('p', { style: 'color:#666;' }, '暂无来源地区采样数据。')
-					: E('table', { 'class': 'table' }, [
-						E('tr', { 'class': 'tr table-titles' }, [
-							E('th', { 'class': 'th' }, '地区'),
-							E('th', { 'class': 'th' }, '采样次数'),
-							E('th', { 'class': 'th' }, '独立 IP'),
-							E('th', { 'class': 'th' }, '最近命中')
-						])
-					].concat(countries.map(function(c) {
-						return E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td' }, c.country || '未知'),
-							E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(c.count || 0)),
-							E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(c.unique_ips || 0)),
-							E('td', { 'class': 'td', style: MONO_STYLE }, c.last_time || '-')
-						]);
-					})))
-			]);
-
-			var ports = Array.isArray(logData.by_port) ? logData.by_port : [];
-			var portSection = E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '目标端口排行（Top 15）'),
-				!ports.length
-					? E('p', { style: 'color:#666;' }, '暂无端口采样数据。')
-					: E('table', { 'class': 'table' }, [
-						E('tr', { 'class': 'tr table-titles' }, [
-							E('th', { 'class': 'th' }, '协议'),
-							E('th', { 'class': 'th' }, '端口'),
-							E('th', { 'class': 'th' }, '采样次数'),
-							E('th', { 'class': 'th' }, '独立 IP'),
-							E('th', { 'class': 'th' }, '最近命中')
-						])
-					].concat(ports.map(function(p) {
-						return E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td' }, p.proto || '-'),
-							E('td', { 'class': 'td', style: MONO_STYLE }, p.port || '-'),
-							E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(p.count || 0)),
-							E('td', { 'class': 'td', style: MONO_STYLE }, fmtNum(p.unique_ips || 0)),
-							E('td', { 'class': 'td', style: MONO_STYLE }, p.last_time || '-')
-						]);
-					})))
-			]);
-
-			dom.content(logBox, [ ruleSection, countrySection, portSection ]);
 		}
 
 		function refreshAll() {
 			return Promise.all([
 				callStatus().catch(function() { return {}; }),
 				callDynamicList().catch(function() { return []; }),
-				callLogs(200).catch(function() { return {}; })
+				callLogs(200, logSource).catch(function() { return {}; })
 			]).then(function(res) {
 				renderStatus(res[0]);
-				renderDynamic(res[1]);
+				lastDyn = Array.isArray(res[1]) ? res[1] : [];
+				dynPanel.renderDynamic(lastDyn);
 				renderLogs(res[2], res[0]);
 			});
 		}
 		this._refresh = refreshAll;
 
-		// Policy Map (high-frequency options + collapsible advanced options)
-		var policyMap = new form.Map('guardlab');
-		var ps = policyMap.section(form.NamedSection, 'main', 'guardlab', '防护策略',
-			'修改后点击底部“保存并应用”立即生效。');
-		ps.addremove = false;
-		ps.anonymous = false;
+		logSourceSelect.addEventListener('change', function() {
+			logSource = logSourceSelect.value || 'all';
+			refreshLogsOnly();
+		});
 
-		var o;
-		o = ps.option(form.Flag, 'enabled', '启用 GuardLab');
-		o.default = '0';
-		o.rmempty = false;
+		// Build sub-tab panels using baseclass modules AFTER uci.load('guardlab') completed
+		var sitesPanel = tabSites.createPanel({
+			initialCerts: initialCerts,
+			initialLuciEntry: initialEntry.ok !== false ? initialEntry : (lastStatus.nginx && lastStatus.nginx.luci_entry) || {},
+			initialLastError: lastStatus.nginx_last_error || (lastStatus.nginx && lastStatus.nginx.last_error) || null,
+			onRetryApply: runNginxApplyAction
+		});
 
-		function addFeedFlag(id, title, desc) {
-			var f = ps.option(form.Flag, '_feed_' + id, title, desc);
-			f.rmempty = false;
-			f.cfgvalue = function(section_id) {
-				var cur = uci.get('guardlab', section_id, 'feeds');
-				if (!Array.isArray(cur)) cur = cur ? [ cur ] : [];
-				return cur.indexOf(id) !== -1 ? '1' : '0';
-			};
-			f.write = function(section_id, value) {
-				var cur = uci.get('guardlab', section_id, 'feeds');
-				if (!Array.isArray(cur)) cur = cur ? [ cur ] : [];
-				var next = cur.filter(function(x) { return x !== id; });
-				if (value === '1') next.push(id);
-				uci.set('guardlab', section_id, 'feeds', next);
-			};
-			f.remove = function(section_id) { f.write(section_id, '0'); };
-			return f;
-		}
+		var luciPanel = tabLuciEntry.createPanel({
+			initialEntry: initialEntry,
+			initialCerts: initialCerts,
+			callLuciEntryGet: callLuciEntryGet,
+			callLuciEntrySet: callLuciEntrySet,
+			callListCerts: callListCerts,
+			onUpdated: function(entry, certs) {
+				if (entry && entry.ok !== false)
+					sitesPanel.updateLuciEntry(entry);
+				if (Array.isArray(certs))
+					sitesPanel.updateCerts(certs);
+				refreshAll();
+			}
+		});
 
-		addFeedFlag('littlejake_all', '订阅 LittleJake 全量聚合', '国内 USTC + 主流国际威胁源聚合（IPv4 + IPv6）。');
-		addFeedFlag('spamhaus_dropv6', '订阅 Spamhaus DROPv6', '权威恶意 IPv6 网段列表。');
+		var firewallMap = tabFirewall.createMap();
 
-		o = ps.option(form.ListValue, 'geoip_mode', 'GeoIP 入站策略', '按国家/地区过滤 WAN 新建入站连接（IPv4 + IPv6）。');
-		o.value('off', '关闭');
-		o.value('allow', '仅放行指定国家（如仅 CN）');
-		o.value('block', '封禁指定国家');
-		o.default = 'off';
+		var dynPanel = tabDynamic.createPanel({
+			initialEntries: lastDyn,
+			callBan: callBan,
+			callUnban: callUnban,
+			callBanPermanent: callBanPermanent,
+			onRefresh: refreshAll
+		});
 
-		o = ps.option(form.DynamicList, 'geoip_countries', '国家代码（ISO-2）', '两位国家代码，例如 CN、HK、US。');
-		o.depends('geoip_mode', 'allow');
-		o.depends('geoip_mode', 'block');
-		o.retain = true;
-		o.placeholder = 'CN';
-		o.validate = function(section_id, value) {
-			var codes = Array.isArray(value) ? value : [ value ];
-			return codes.every(function(code) {
-				var cc = String(code || '').trim();
-				return !cc || /^[A-Za-z]{2}$/.test(cc);
-			}) || '每个国家代码须为两个英文字母，例如 CN。';
-		};
-
-		o = ps.option(form.Flag, 'antiscan_enabled', '内核级动态防扫描', '同一来源的非豁免 WAN 入站新建流量超过阈值时，自动临时封禁该来源。');
-		o.default = '1';
-		o.rmempty = false;
-
-		o = ps.option(form.Flag, 'auto_update', '每日自动更新订阅', '默认每日凌晨自动同步情报源并重载规则。');
-		o.default = '1';
-		o.rmempty = false;
-
-		var showAdv = ps.option(form.Flag, '_show_advanced', '显示高级设置',
-			'一般保持默认即可；展开后可调整 WAN 接口、豁免端口、防扫描阈值与日志限速。');
-		showAdv.default = '0';
-		showAdv.cfgvalue = function() { return '0'; };
-		showAdv.write = function() {};
-		showAdv.remove = function() {};
-
-		o = ps.option(form.DynamicList, 'wan_ifaces', 'WAN 接口（可选）', '留空自动识别默认 WAN 出口（如 pppoe-wan）。');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.placeholder = 'pppoe-wan';
-
-		o = ps.option(form.DynamicList, 'custom_feeds', '自定义订阅 URL', '每行一个 IP/CIDR 的纯文本 HTTP/HTTPS 列表。');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.placeholder = 'https://example.com/blocklist.txt';
-
-		o = ps.option(form.DynamicList, 'exempt_ports', '防扫描豁免端口', '仅跳过动态防扫描与动态封禁，威胁情报黑名单仍照常拦截；格式如 udp/500、tcp/51798、both/51798。');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.placeholder = 'udp/500';
-
-		o = ps.option(form.Value, 'antiscan_threshold', '防扫描触发阈值（新建连接数）');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.datatype = 'range(3,1000)';
-		o.default = '15';
-
-		o = ps.option(form.Value, 'antiscan_window', '防扫描统计窗口（秒）');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.datatype = 'range(1,300)';
-		o.default = '10';
-
-		o = ps.option(form.Value, 'antiscan_ban_timeout', '动态封禁时长（秒）');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.datatype = 'range(60,604800)';
-		o.default = '3600';
-
-		o = ps.option(form.Flag, 'log_enabled', '记录拦截日志（限速采样）');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.default = '1';
-		o.rmempty = false;
-
-		o = ps.option(form.Value, 'log_rate', '日志限速', '例如 5/minute、10/minute。');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.default = '5/minute';
-
-		o = ps.option(form.Value, 'update_hour', '自动更新小时（0–23）', '在该小时的 15 分自动同步并应用规则。');
-		o.depends('_show_advanced', '1');
-		o.retain = true;
-		o.datatype = 'range(0,23)';
-		o.default = '4';
-
-		// Lists Map
-		var listsMap = new form.Map('guardlab');
-		var ls = listsMap.section(form.NamedSection, 'main', 'guardlab', '黑白名单',
-			'支持 IPv4 / IPv6 单 IP 或 CIDR 网段，白名单优先级最高。');
-		ls.addremove = false;
-		ls.anonymous = false;
-
-		o = ls.option(form.DynamicList, 'allowlist', '永久白名单', '匹配后永远优先放行，不受威胁源、GeoIP 或防扫描影响。');
-		o.placeholder = '1.2.3.4 或 240e::/20';
-
-		o = ls.option(form.DynamicList, 'blocklist', '永久黑名单', '无条件丢弃来自该地址的 WAN 入站连接。');
-		o.placeholder = '203.0.113.0/24';
-
-		this._maps = [ policyMap, listsMap ];
+		this._maps = [ sitesPanel.map, firewallMap ];
+		if (dynPanel.linkageMap)
+			this._maps.push(dynPanel.linkageMap);
 
 		renderStatus(lastStatus);
-		renderDynamic(lastDyn);
 		renderLogs(lastLogs, lastStatus);
 
-		return Promise.all([
-			policyMap.render(),
-			listsMap.render()
-		]).then(function(rendered) {
+		var renderPromises = [
+			sitesPanel.map.render(),
+			firewallMap.render()
+		];
+		if (dynPanel.linkageMap)
+			renderPromises.push(dynPanel.linkageMap.render());
+
+		return Promise.all(renderPromises).then(function(rendered) {
 			var overviewPane = E('div', {
 				'data-tab': 'overview',
 				'data-tab-title': '概览'
 			}, [
 				E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
 					E('h3', { style: 'margin-top:0;' }, '运行状态'),
+					overviewErrBox,
 					statusBox
 				])
 			]);
 
-			var policyPane = E('div', {
-				'data-tab': 'policy',
-				'data-tab-title': '防护策略'
-			}, [ stripNestedMapStyle(rendered[0]) ]);
+			var luciPane = E('div', {
+				'data-tab': 'luci_entry',
+				'data-tab-title': 'LuCI 入口'
+			}, [ luciPanel.node ]);
 
-			var listsPane = E('div', {
-				'data-tab': 'lists',
-				'data-tab-title': '黑白名单'
+			var sitesPane = E('div', {
+				'data-tab': 'sites',
+				'data-tab-title': '反代站点'
+			}, [
+				sitesPanel.errorBox,
+				stripNestedMapStyle(rendered[0])
+			]);
+
+			var firewallPane = E('div', {
+				'data-tab': 'firewall',
+				'data-tab-title': '防火墙护栏'
 			}, [ stripNestedMapStyle(rendered[1]) ]);
+
+			var dynChildren = [ dynPanel.manualSection ];
+			if (dynPanel.linkageMap && rendered[2])
+				dynChildren.push(stripNestedMapStyle(rendered[2]));
+			else if (dynPanel.missingNotice)
+				dynChildren.push(dynPanel.missingNotice);
 
 			var dynPane = E('div', {
 				'data-tab': 'dynamic',
 				'data-tab-title': '动态封禁'
-			}, [
-				E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [ dynBox ])
-			]);
+			}, dynChildren);
 
 			var logsPane = E('div', {
 				'data-tab': 'logs',
-				'data-tab-title': '拦截统计'
-			}, [ logBox ]);
+				'data-tab-title': '日志'
+			}, [
+				E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
+					E('h3', { style: 'margin-top:0;' }, '拦截与安全日志'),
+					E('div', { 'class': 'cbi-section-descr' }, '内核计数器实时累加；Nginx 日志仅记录脱敏路径，不含查询参数、Cookie 或 Authorization。'),
+					logStatsBox,
+					E('div', { style: 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;' }, [
+						E('span', { 'class': 'cbi-value-description' }, '仅在当前标签页可见时每 5 秒自动刷新。'),
+						E('div', { style: 'display:flex;align-items:center;gap:8px;' }, [
+							logSourceSelect,
+							logRefreshBtn
+						])
+					]),
+					logTextarea
+				])
+			]);
 
-			var tabGroup = E('div', {}, [ overviewPane, policyPane, listsPane, dynPane, logsPane ]);
+			var tabGroup = E('div', {}, [
+				overviewPane,
+				luciPane,
+				sitesPane,
+				firewallPane,
+				dynPane,
+				logsPane
+			]);
 			var root = E('div', { 'class': 'cbi-map' }, [
 				E('h2', {}, 'GuardLab'),
-				E('div', { 'class': 'cbi-map-descr' }, 'WAN 入站防火墙，仅过滤新建入站连接。'),
+				E('div', { 'class': 'cbi-map-descr' }, 'WAN 入站防火墙护栏与 Nginx 反向代理安全网关。'),
 				tabGroup
 			]);
 
-			[ overviewPane, policyPane, listsPane, dynPane, logsPane ].forEach(function(pane) {
+			[ overviewPane, luciPane, sitesPane, firewallPane, dynPane, logsPane ].forEach(function(pane) {
 				pane.addEventListener('cbi-tab-active', function(ev) {
 					var tab = (ev && ev.detail && ev.detail.tab) || pane.getAttribute('data-tab');
 					syncFooterVisibility(tab);
-					if (tab === 'overview' || tab === 'dynamic' || tab === 'logs')
+					if (tab === 'logs') {
+						refreshLogsOnly();
+					} else if (tab === 'overview' || tab === 'dynamic') {
 						refreshAll();
+					} else if (tab === 'sites' || tab === 'luci_entry') {
+						Promise.all([
+							callListCerts().catch(function() { return null; }),
+							tab === 'sites' ? callStatus().catch(function() { return null; }) : Promise.resolve(null)
+						]).then(function(res) {
+							if (res[0] && Array.isArray(res[0].certs)) {
+								sitesPanel.updateCerts(res[0].certs);
+								luciPanel.refreshCerts(res[0].certs);
+							}
+							if (res[1])
+								renderStatus(res[1]);
+						});
+					}
 				});
 			});
 
+			// Attach tabGroup into root BEFORE calling ui.tabs.initTabGroup
 			ui.tabs.initTabGroup(tabGroup.childNodes);
 			syncFooterVisibility('overview');
 
 			poll.add(function() {
+				pollTick++;
 				if (busy || document.hidden) return;
-				if (overviewPane.offsetParent !== null || dynPane.offsetParent !== null || logsPane.offsetParent !== null)
+				if (logsPane.offsetParent !== null)
+					return refreshLogsOnly();
+				if (pollTick % 2 === 0 && (overviewPane.offsetParent !== null || dynPane.offsetParent !== null))
 					return refreshAll();
-			}, 10);
+			}, 5);
 
 			return root;
 		});
