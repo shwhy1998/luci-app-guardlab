@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -567,5 +568,296 @@ config linkage 'linkage'
 	}
 	if r = send(`{not-json`); r["ok"] != false {
 		t.Fatalf("expected malformed JSON error, got %+v", r)
+	}
+}
+
+func TestBenignEventsDoNotAllocateOrEvictTrackers(t *testing.T) {
+	cfg := config.Default()
+	cfg.Linkage.ProbeThreshold = 2
+
+	var calls []banCall
+	eng := NewEngine(cfg, Options{
+		BanFunc: func(ip string, timeoutSec int) error {
+			calls = append(calls, banCall{ip: ip, timeout: timeoutSec})
+			return nil
+		},
+	})
+
+	// Benign 404/500 events on an empty engine must not allocate trackers.
+	for i := 0; i < 50; i++ {
+		ip := fmt.Sprintf("45.10.0.%d", i+1)
+		eng.ProcessEvent(SecEvent{IP: ip, Status: 404, URI: "/missing"})
+		eng.ProcessEvent(SecEvent{IP: ip, Status: 502, URI: "/backend"})
+	}
+	if got := eng.Stats().TrackedIPs; got != 0 {
+		t.Fatalf("expected 0 trackers for benign events, got %d", got)
+	}
+	if got := len(eng.Events(200)); got != 100 {
+		t.Fatalf("expected benign events recorded in ring buffer, got %d", got)
+	}
+
+	// Fill tracker table with attackers holding 1 probe hit each.
+	for i := 0; i < MaxTrackedIPs; i++ {
+		ip := fmt.Sprintf("45.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		if b, _ := eng.ProcessEvent(SecEvent{IP: ip, Status: 403, URI: "/.env", Probe: 1}); b {
+			t.Fatalf("first probe hit for %s should not ban", ip)
+		}
+	}
+
+	// Flood benign 404/500 events from new public IPs.
+	for i := 0; i < 500; i++ {
+		ip := fmt.Sprintf("46.0.%d.%d", (i>>8)&0xff, i&0xff)
+		eng.ProcessEvent(SecEvent{IP: ip, Status: 404, URI: "/favicon.ico"})
+		eng.ProcessEvent(SecEvent{IP: ip, Status: 500, URI: "/err"})
+	}
+
+	// Oldest attacker (45.0.0.0) must not have been evicted by benign events.
+	banned, reason := eng.ProcessEvent(SecEvent{IP: "45.0.0.0", Status: 403, URI: "/.env", Probe: 1})
+	if !banned || reason != "probe:/.env" {
+		t.Fatalf("expected oldest attacker 45.0.0.0 to still be tracked and ban on 2nd hit, got banned=%v reason=%q", banned, reason)
+	}
+	if len(calls) != 1 || calls[0].ip != "45.0.0.0" {
+		t.Fatalf("unexpected ban calls: %+v", calls)
+	}
+}
+
+func TestBanFuncErrorPreservesHitsAndRollsBack(t *testing.T) {
+	t.Run("probe_window_preserved", func(t *testing.T) {
+		clk := newTestClock(time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC))
+		cfg := config.Default()
+		cfg.Linkage.ProbeThreshold = 2
+
+		attempts := 0
+		eng := NewEngine(cfg, Options{
+			Now: clk.Now,
+			BanFunc: func(ip string, timeoutSec int) error {
+				attempts++
+				if attempts == 1 {
+					return errors.New("nft unavailable")
+				}
+				return nil
+			},
+		})
+
+		if b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.12", Status: 403, URI: "/.env", Probe: 1}); b {
+			t.Fatal("hit 1 should not ban")
+		}
+		if b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.12", Status: 403, URI: "/.env", Probe: 1}); b {
+			t.Fatal("hit 2 should return false when BanFunc fails")
+		}
+		if st := eng.Stats(); st.Triggered != 0 {
+			t.Fatalf("expected Triggered=0 after BanFunc failure, got %d", st.Triggered)
+		}
+		if len(eng.Bans()) != 0 {
+			t.Fatalf("expected 0 ban records after BanFunc failure, got %d", len(eng.Bans()))
+		}
+
+		// Hit 3 immediately retries because cooldown rolled back and prior hits were restored.
+		banned, reason := eng.ProcessEvent(SecEvent{IP: "198.51.100.12", Status: 403, URI: "/.env", Probe: 1})
+		if !banned || reason != "probe:/.env" {
+			t.Fatalf("expected hit 3 to ban with probe:/.env, got banned=%v reason=%q", banned, reason)
+		}
+		if attempts != 2 || eng.Stats().Triggered != 1 || len(eng.Bans()) != 1 {
+			t.Fatalf("unexpected post-retry state: attempts=%d stats=%+v bans=%d", attempts, eng.Stats(), len(eng.Bans()))
+		}
+	})
+
+	t.Run("burst_window_preserved", func(t *testing.T) {
+		clk := newTestClock(time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC))
+		cfg := config.Default()
+		cfg.Linkage.BurstThreshold = 5
+
+		attempts := 0
+		eng := NewEngine(cfg, Options{
+			Now: clk.Now,
+			BanFunc: func(ip string, timeoutSec int) error {
+				attempts++
+				if attempts == 1 {
+					return errors.New("nft busy")
+				}
+				return nil
+			},
+		})
+
+		for i := 0; i < 4; i++ {
+			if b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.13", Status: 403, URI: "/api"}); b {
+				t.Fatalf("hit %d should not ban", i+1)
+			}
+		}
+		if b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.13", Status: 403, URI: "/api"}); b {
+			t.Fatal("hit 5 should return false when BanFunc fails")
+		}
+		banned, reason := eng.ProcessEvent(SecEvent{IP: "198.51.100.13", Status: 403, URI: "/api"})
+		if !banned || reason != "burst:403" {
+			t.Fatalf("expected hit 6 to ban with burst:403, got banned=%v reason=%q", banned, reason)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts)
+		}
+	})
+}
+
+func TestClearBanDuringInFlightBanFunc(t *testing.T) {
+	t.Run("error_rollback_does_not_clobber_same_second_reban", func(t *testing.T) {
+		clk := newTestClock(time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC))
+		cfg := config.Default()
+		cfg.Linkage.ProbeThreshold = 1
+
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		callNum := 0
+
+		eng := NewEngine(cfg, Options{
+			Now: clk.Now,
+			BanFunc: func(ip string, timeoutSec int) error {
+				mu.Lock()
+				callNum++
+				n := callNum
+				mu.Unlock()
+				if n == 1 {
+					close(firstEntered)
+					<-releaseFirst
+					return errors.New("stale failure")
+				}
+				return nil
+			},
+		})
+
+		type result struct {
+			banned bool
+			reason string
+		}
+		res1Ch := make(chan result, 1)
+		go func() {
+			b, r := eng.ProcessEvent(SecEvent{IP: "198.51.100.55", Status: 403, URI: "/.env", Probe: 1})
+			res1Ch <- result{banned: b, reason: r}
+		}()
+
+		<-firstEntered
+		eng.ClearBan("198.51.100.55")
+
+		// Same second (identical expiresAt): re-ban succeeds.
+		b2, r2 := eng.ProcessEvent(SecEvent{IP: "198.51.100.55", Status: 403, URI: "/.env", Probe: 1})
+		if !b2 || r2 != "probe:/.env" {
+			t.Fatalf("expected re-ban after ClearBan to succeed, got banned=%v reason=%q", b2, r2)
+		}
+
+		// Now let the first BanFunc fail; it must not clear the second ban's cooldown.
+		close(releaseFirst)
+		res1 := <-res1Ch
+		if res1.banned {
+			t.Fatalf("expected first failing BanFunc to return false, got %+v", res1)
+		}
+
+		if b3, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.55", Status: 403, URI: "/.env", Probe: 1}); b3 {
+			t.Fatal("stale BanFunc error clobbered active cooldown from same-second re-ban")
+		}
+		if st := eng.Stats(); st.Triggered != 1 {
+			t.Fatalf("expected Triggered=1, got %d", st.Triggered)
+		}
+		if len(eng.Bans()) != 1 {
+			t.Fatalf("expected 1 ban record, got %d", len(eng.Bans()))
+		}
+	})
+
+	t.Run("success_after_clearban_does_not_record_ban", func(t *testing.T) {
+		clk := newTestClock(time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC))
+		cfg := config.Default()
+		cfg.Linkage.ProbeThreshold = 1
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var mu sync.Mutex
+		calls := 0
+
+		eng := NewEngine(cfg, Options{
+			Now: clk.Now,
+			BanFunc: func(ip string, timeoutSec int) error {
+				mu.Lock()
+				calls++
+				n := calls
+				mu.Unlock()
+				if n == 1 {
+					close(entered)
+					<-release
+				}
+				return nil
+			},
+		})
+
+		resCh := make(chan bool, 1)
+		go func() {
+			b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.56", Status: 403, URI: "/.env", Probe: 1})
+			resCh <- b
+		}()
+
+		<-entered
+		eng.ClearBan("198.51.100.56")
+		close(release)
+
+		if <-resCh {
+			t.Fatal("expected in-flight BanFunc invalidated by ClearBan not to report banned=true")
+		}
+		if st := eng.Stats(); st.Triggered != 0 {
+			t.Fatalf("expected Triggered=0 when ClearBan ran during BanFunc, got %d", st.Triggered)
+		}
+		if len(eng.Bans()) != 0 {
+			t.Fatalf("expected 0 ban records when ClearBan ran during BanFunc, got %d", len(eng.Bans()))
+		}
+		if b, _ := eng.ProcessEvent(SecEvent{IP: "198.51.100.56", Status: 403, URI: "/.env", Probe: 1}); !b {
+			t.Fatal("expected fresh violation after ClearBan to re-ban")
+		}
+	})
+}
+
+func TestCloseActiveIPCConnsUnblocksHandler(t *testing.T) {
+	eng := NewEngine(config.Default(), Options{})
+	server, client := net.Pipe()
+	defer client.Close()
+
+	eng.ipcMu.Lock()
+	eng.ipcConns[server] = struct{}{}
+	eng.ipcMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		eng.handleIPCConn(server)
+	}()
+
+	start := time.Now()
+	eng.closeActiveIPCConns()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("handleIPCConn took too long to exit after closeActiveIPCConns: %v", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for handleIPCConn to exit after closeActiveIPCConns")
+	}
+}
+
+func TestNowSampledUnderMutex(t *testing.T) {
+	var eng *Engine
+	lockHeld := false
+	eng = NewEngine(config.Default(), Options{
+		Now: func() time.Time {
+			if eng != nil {
+				if eng.mu.TryLock() {
+					eng.mu.Unlock()
+					lockHeld = false
+				} else {
+					lockHeld = true
+				}
+			}
+			return time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC)
+		},
+	})
+
+	eng.ProcessEvent(SecEvent{IP: "198.51.100.99", Status: 403, URI: "/.env", Probe: 1})
+	if !lockHeld {
+		t.Fatal("expected e.now() to be called while holding e.mu")
 	}
 }

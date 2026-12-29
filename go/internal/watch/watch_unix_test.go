@@ -92,33 +92,51 @@ func TestRunUnixSockets(t *testing.T) {
 		t.Fatal("timed out waiting for BanFunc from unixgram datagram")
 	}
 
-	// Query watch.sock for stats.
+	// Query watch.sock for stats, polling briefly until Triggered==1 is committed.
 	ipcConn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: watchSock, Net: "unix"})
 	if err != nil {
 		t.Fatalf("dial unix stream failed: %v", err)
 	}
 	defer ipcConn.Close()
-	if _, err := ipcConn.Write([]byte(`{"op":"stats"}` + "\n")); err != nil {
-		t.Fatalf("write ipc failed: %v", err)
-	}
-	line, err := bufio.NewReader(ipcConn).ReadBytes('\n')
-	if err != nil {
-		t.Fatalf("read ipc failed: %v", err)
-	}
+	reader := bufio.NewReader(ipcConn)
 	var resp struct {
 		OK    bool  `json:"ok"`
 		Stats Stats `json:"stats"`
 	}
-	if err := json.Unmarshal(line, &resp); err != nil {
-		t.Fatalf("unmarshal ipc response failed: %v", err)
+	pollDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(pollDeadline) {
+		if _, err := ipcConn.Write([]byte(`{"op":"stats"}` + "\n")); err != nil {
+			t.Fatalf("write ipc failed: %v", err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read ipc failed: %v", err)
+		}
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("unmarshal ipc response failed: %v", err)
+		}
+		if resp.OK && resp.Stats.Running && resp.Stats.Triggered == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !resp.OK || !resp.Stats.Running || resp.Stats.Triggered != 1 {
 		t.Fatalf("unexpected ipc stats response: %+v", resp)
 	}
 
+	// Cancel while ipcConn is still open to verify Run closes active IPC connections immediately.
+	shutdownStart := time.Now()
 	cancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("Run returned error on cancel: %v", err)
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run returned error on cancel: %v", err)
+		}
+		if elapsed := time.Since(shutdownStart); elapsed > 2*time.Second {
+			t.Fatalf("Run shutdown stalled on open IPC connection: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Run to shut down with open IPC connection")
 	}
 
 	// Verify sockets are cleaned up on exit.

@@ -247,6 +247,7 @@ type ipState struct {
 	ip        string
 	lastSeen  time.Time
 	banUntil  int64
+	banGen    uint64
 	probeHits []time.Time
 	burstHits []time.Time
 }
@@ -256,6 +257,10 @@ type Engine struct {
 	opts    Options
 	now     func() time.Time
 	running atomic.Bool
+
+	ipcMu    sync.Mutex
+	ipcConns map[net.Conn]struct{}
+	ipcDone  bool
 
 	mu            sync.Mutex
 	cfg           config.Config
@@ -296,6 +301,7 @@ func NewEngine(cfg config.Config, opts Options) *Engine {
 	e := &Engine{
 		opts:     opts,
 		now:      nowFn,
+		ipcConns: make(map[net.Conn]struct{}),
 		trackers: make(map[string]*list.Element),
 		order:    list.New(),
 		events:   newRingBuf[SecEvent](EventRingCap),
@@ -442,9 +448,9 @@ func pruneHits(hits []time.Time, cutoff time.Time) []time.Time {
 // Returns (true, reason) when an active ban succeeds, or (false, reason) in monitor-only mode.
 func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 	monitorOnly := e.isMonitorOnly()
-	now := e.now()
 
 	e.mu.Lock()
+	now := e.now()
 	e.received++
 
 	addr, ok := parseNormalizedIP(strings.TrimSpace(ev.IP))
@@ -479,17 +485,33 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		return false, ""
 	}
 
-	st := e.getOrCreateTrackerLocked(ev.IP, now)
-	if st.banUntil > 0 && now.Unix() < st.banUntil {
-		ev.Action = "cooldown"
+	probeEligible := l.ProbeEnabled && l.ProbeThreshold > 0 && l.ProbeWindow > 0 && ev.Probe > 0
+	burstEligible := l.BurstEnabled && l.BurstThreshold > 0 && l.BurstWindow > 0 && e.burstStatuses[ev.Status]
+
+	if elem, exists := e.trackers[ev.IP]; exists {
+		st := elem.Value.(*ipState)
+		if st.banUntil > 0 && now.Unix() < st.banUntil {
+			ev.Action = "cooldown"
+			e.events.push(ev)
+			e.mu.Unlock()
+			return false, ""
+		}
+		if !probeEligible && !burstEligible {
+			e.events.push(ev)
+			e.mu.Unlock()
+			return false, ""
+		}
+	} else if !probeEligible && !burstEligible {
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
 	}
+
+	st := e.getOrCreateTrackerLocked(ev.IP, now)
 	st.banUntil = 0
 
 	var timeoutSec int
-	if l.ProbeEnabled && l.ProbeThreshold > 0 && l.ProbeWindow > 0 && ev.Probe > 0 {
+	if probeEligible {
 		cutoff := now.Add(-time.Duration(l.ProbeWindow) * time.Second)
 		st.probeHits = append(pruneHits(st.probeHits, cutoff), now)
 		if len(st.probeHits) >= l.ProbeThreshold {
@@ -502,7 +524,7 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		}
 	}
 
-	if reason == "" && l.BurstEnabled && l.BurstThreshold > 0 && l.BurstWindow > 0 && e.burstStatuses[ev.Status] {
+	if reason == "" && burstEligible {
 		cutoff := now.Add(-time.Duration(l.BurstWindow) * time.Second)
 		st.burstHits = append(pruneHits(st.burstHits, cutoff), now)
 		if len(st.burstHits) >= l.BurstThreshold {
@@ -521,9 +543,9 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		timeoutSec = defaultBanTimeoutSec
 	}
 	expiresAt := now.Unix() + int64(timeoutSec)
+	st.banGen++
+	myGen := st.banGen
 	st.banUntil = expiresAt
-	st.probeHits = nil
-	st.burstHits = nil
 
 	rec := BanRecord{
 		IP:          ev.IP,
@@ -537,6 +559,8 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 	ev.Reason = reason
 
 	if monitorOnly {
+		st.probeHits = nil
+		st.burstHits = nil
 		ev.Action = "monitor_ban"
 		e.monitorBans++
 		e.bans.push(rec)
@@ -547,6 +571,8 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 
 	banFn := e.opts.BanFunc
 	if banFn == nil {
+		st.probeHits = nil
+		st.burstHits = nil
 		ev.Action = "ban"
 		e.triggered++
 		e.bans.push(rec)
@@ -555,17 +581,30 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		return true, reason
 	}
 
+	savedProbeHits := append([]time.Time(nil), st.probeHits...)
+	savedBurstHits := append([]time.Time(nil), st.burstHits...)
+	st.probeHits = nil
+	st.burstHits = nil
+
 	e.mu.Unlock()
 	err := banFn(ev.IP, timeoutSec)
 	e.mu.Lock()
 	if err != nil {
 		if elem, exists := e.trackers[ev.IP]; exists {
 			cur := elem.Value.(*ipState)
-			if cur.banUntil == expiresAt {
+			if cur.banGen == myGen {
 				cur.banUntil = 0
+				cur.probeHits = savedProbeHits
+				cur.burstHits = savedBurstHits
 			}
 		}
 		ev.Action = "ban_error"
+		e.events.push(ev)
+		e.mu.Unlock()
+		return false, ""
+	}
+	if elem, exists := e.trackers[ev.IP]; exists && elem.Value.(*ipState).banGen != myGen {
+		ev.Action = "ban_cleared"
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
@@ -588,6 +627,7 @@ func (e *Engine) ClearBan(ip string) {
 	e.mu.Lock()
 	if elem, exists := e.trackers[key]; exists {
 		st := elem.Value.(*ipState)
+		st.banGen++
 		st.banUntil = 0
 		st.probeHits = nil
 		st.burstHits = nil
@@ -708,6 +748,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		return fmt.Errorf("chmod %s: %w", e.opts.WatchSockPath, err)
 	}
 
+	e.ipcMu.Lock()
+	if e.ipcConns == nil {
+		e.ipcConns = make(map[net.Conn]struct{})
+	}
+	e.ipcDone = false
+	e.ipcMu.Unlock()
+
 	e.running.Store(true)
 	defer func() {
 		e.running.Store(false)
@@ -722,6 +769,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		<-ctx.Done()
 		_ = nginxConn.Close()
 		_ = watchLn.Close()
+		e.closeActiveIPCConns()
 	}()
 
 	wg.Add(1)
@@ -798,6 +846,20 @@ func (e *Engine) serveNginxDatagrams(ctx context.Context, conn *net.UnixConn) {
 	}
 }
 
+func (e *Engine) closeActiveIPCConns() {
+	e.ipcMu.Lock()
+	e.ipcDone = true
+	conns := make([]net.Conn, 0, len(e.ipcConns))
+	for c := range e.ipcConns {
+		conns = append(conns, c)
+	}
+	e.ipcConns = make(map[net.Conn]struct{})
+	e.ipcMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 func (e *Engine) serveIPC(ctx context.Context, ln *net.UnixListener) {
 	sem := make(chan struct{}, maxConcurrentIPC)
 	var connWG sync.WaitGroup
@@ -812,10 +874,24 @@ func (e *Engine) serveIPC(ctx context.Context, ln *net.UnixListener) {
 		}
 		select {
 		case sem <- struct{}{}:
+			e.ipcMu.Lock()
+			if e.ipcDone {
+				e.ipcMu.Unlock()
+				_ = conn.Close()
+				<-sem
+				return
+			}
+			e.ipcConns[conn] = struct{}{}
+			e.ipcMu.Unlock()
 			connWG.Add(1)
 			go func(c net.Conn) {
 				defer connWG.Done()
-				defer func() { <-sem }()
+				defer func() {
+					e.ipcMu.Lock()
+					delete(e.ipcConns, c)
+					e.ipcMu.Unlock()
+					<-sem
+				}()
 				e.handleIPCConn(c)
 			}(conn)
 		default:
