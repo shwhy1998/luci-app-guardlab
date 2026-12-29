@@ -4,30 +4,38 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"guardlab/internal/config"
 )
 
 type RenderInput struct {
-	Config      config.Config
-	WanIfaces   []string
-	AllowV4     []netip.Prefix
-	AllowV6     []netip.Prefix
-	BlockV4     []netip.Prefix
-	BlockV6     []netip.Prefix
-	FeedV4      []netip.Prefix
-	FeedV6      []netip.Prefix
-	GeoV4       []netip.Prefix
-	GeoV6       []netip.Prefix
-	DynamicV4   []DynamicEntry
-	DynamicV6   []DynamicEntry
+	Config             config.Config
+	WanIfaces          []string
+	AllowV4            []netip.Prefix
+	AllowV6            []netip.Prefix
+	BlockV4            []netip.Prefix
+	BlockV6            []netip.Prefix
+	FeedV4             []netip.Prefix
+	FeedV6             []netip.Prefix
+	GeoV4              []netip.Prefix
+	GeoV6              []netip.Prefix
+	DynamicV4          []DynamicEntry
+	DynamicV6          []DynamicEntry
+	NginxBanV4         []DynamicEntry
+	NginxBanV6         []DynamicEntry
+	AutoExemptTCPPorts []string
 }
 
 type DynamicEntry struct {
 	IP         string `json:"ip"`
 	Family     string `json:"family"`
 	Country    string `json:"country,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Site       string `json:"site,omitempty"`
+	Port       int    `json:"port,omitempty"`
 	ExpiresSec int64  `json:"expires_sec"`
 }
 
@@ -90,6 +98,8 @@ func RenderPlan(in RenderInput, chunkSize int) (ApplyPlan, error) {
 	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
 	chunks = appendDynamicChunks(chunks, "dynamic_v4", banTimeout, in.DynamicV4, chunkSize)
 	chunks = appendDynamicChunks(chunks, "dynamic_v6", banTimeout, in.DynamicV6, chunkSize)
+	chunks = appendDynamicChunks(chunks, "nginx_ban_v4", banTimeout, in.NginxBanV4, chunkSize)
+	chunks = appendDynamicChunks(chunks, "nginx_ban_v6", banTimeout, in.NginxBanV6, chunkSize)
 
 	var chainsBuf strings.Builder
 	chainsBuf.WriteString("table inet guardlab {\n")
@@ -136,6 +146,7 @@ func writeCountersAndSets(b *strings.Builder, in RenderInput, includeIntervalEle
 		"cnt_allow_v4", "cnt_allow_v6",
 		"cnt_block_v4", "cnt_block_v6",
 		"cnt_dynamic_v4", "cnt_dynamic_v6",
+		"cnt_nginx_v4", "cnt_nginx_v6",
 		"cnt_feed_v4", "cnt_feed_v6",
 		"cnt_geo_v4", "cnt_geo_v6",
 		"cnt_scan_v4", "cnt_scan_v6",
@@ -163,12 +174,15 @@ func writeCountersAndSets(b *strings.Builder, in RenderInput, includeIntervalEle
 	}
 
 	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
-	var d4, d6 []DynamicEntry
+	var d4, d6, n4, n6 []DynamicEntry
 	if includeDynamicElems {
 		d4, d6 = in.DynamicV4, in.DynamicV6
+		n4, n6 = in.NginxBanV4, in.NginxBanV6
 	}
 	writeDynamicSet(b, "dynamic_v4", "ipv4_addr", banTimeout, d4)
 	writeDynamicSet(b, "dynamic_v6", "ipv6_addr", banTimeout, d6)
+	writeDynamicSet(b, "nginx_ban_v4", "ipv4_addr", banTimeout, n4)
+	writeDynamicSet(b, "nginx_ban_v6", "ipv6_addr", banTimeout, n6)
 
 	if in.Config.AntiScanEnabled {
 		fmt.Fprintf(b, "\tset scan_meter_v4 {\n\t\ttype ipv4_addr\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}\n\n")
@@ -181,6 +195,7 @@ func writeChains(b *strings.Builder, in RenderInput) {
 	// WAN interface match expression & exempt ports
 	ifaceExpr := formatIfaceMatch(in.WanIfaces)
 	tcpExempt, udpExempt := config.ParseExemptPorts(in.Config.ExemptPorts)
+	tcpExempt = mergeTCPExemptPorts(tcpExempt, in.AutoExemptTCPPorts)
 
 	// Pre-conntrack raw hook (priority raw - 5): drops malformed TCP scans & blacklisted pure SYN floods before conntrack
 	b.WriteString("\tchain raw_prerouting {\n")
@@ -208,23 +223,7 @@ func writeChains(b *strings.Builder, in RenderInput) {
 	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v6 drop\n")
 	// Only inspect pure inbound SYN packets here; SYN+ACK / ACK return traffic passes untouched to conntrack
 	b.WriteString("\t\ttcp flags & (fin|syn|rst|ack) != syn return\n")
-	if len(in.BlockV4) > 0 {
-		writeDropRule(b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
-	}
-	if len(in.BlockV6) > 0 {
-		writeDropRule(b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
-	}
-	if len(in.FeedV4) > 0 {
-		writeDropRule(b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
-	}
-	if len(in.FeedV6) > 0 {
-		writeDropRule(b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
-	}
-	if len(tcpExempt) > 0 {
-		fmt.Fprintf(b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
-	}
-	writeDropRule(b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
+	writeCommonPolicyRules(b, in, tcpExempt, nil)
 	b.WriteString("\t}\n\n")
 
 	// input & forward hooks (priority filter - 5: runs before fw4 filter)
@@ -254,53 +253,10 @@ func writeChains(b *strings.Builder, in RenderInput) {
 		b.WriteString("\t\tip6 saddr @allow_v6 counter name cnt_allow_v6 return\n")
 	}
 
-	// 2. Manual permanent blocklist
-	if len(in.BlockV4) > 0 {
-		writeDropRule(b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
-	}
-	if len(in.BlockV6) > 0 {
-		writeDropRule(b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
-	}
+	// 2-7. Blocklist, threat feeds, GeoIP, nginx linkage ban, exempt ports, and dynamic banlist
+	writeCommonPolicyRules(b, in, tcpExempt, udpExempt)
 
-	// 3. Threat intelligence feeds (always enforced, even on anti-scan exempt ports)
-	if len(in.FeedV4) > 0 {
-		writeDropRule(b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
-	}
-	if len(in.FeedV6) > 0 {
-		writeDropRule(b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
-	}
-
-	// 4. GeoIP inbound policy (only apply when non-empty to prevent lockouts if download failed)
-	switch in.Config.GeoIPMode {
-	case "allow":
-		if len(in.GeoV4) > 0 {
-			writeDropRule(b, "ip saddr != @geo_v4", "cnt_geo_v4", "geo", in.Config)
-		}
-		if len(in.GeoV6) > 0 {
-			writeDropRule(b, "ip6 saddr != @geo_v6", "cnt_geo_v6", "geo", in.Config)
-		}
-	case "block":
-		if len(in.GeoV4) > 0 {
-			writeDropRule(b, "ip saddr @geo_v4", "cnt_geo_v4", "geo", in.Config)
-		}
-		if len(in.GeoV6) > 0 {
-			writeDropRule(b, "ip6 saddr @geo_v6", "cnt_geo_v6", "geo", in.Config)
-		}
-	}
-
-	// 5. Anti-scan exempt ports (bypass dynamic ban & anti-scan only; threat feeds still apply)
-	if len(tcpExempt) > 0 {
-		fmt.Fprintf(b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
-	}
-	if len(udpExempt) > 0 {
-		fmt.Fprintf(b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
-	}
-
-	// 6. Active dynamic banlist
-	writeDropRule(b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
-
-	// 7. Kernel-level anti-scan (rate-limited dynamic timeout ban)
+	// 8. Kernel-level anti-scan (rate-limited dynamic timeout ban)
 	if in.Config.AntiScanEnabled {
 		ratePerMin, burst := computeScanRate(in.Config.AntiScanThreshold, in.Config.AntiScanWindow)
 		meterTimeout := in.Config.AntiScanWindow
@@ -330,6 +286,71 @@ func writeChains(b *strings.Builder, in RenderInput) {
 		b.WriteString("\t\tcounter name cnt_scan_v6 drop\n")
 		b.WriteString("\t}\n")
 	}
+}
+
+func writeCommonPolicyRules(b *strings.Builder, in RenderInput, tcpExempt, udpExempt []string) {
+	if len(in.BlockV4) > 0 {
+		writeDropRule(b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
+	}
+	if len(in.BlockV6) > 0 {
+		writeDropRule(b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
+	}
+	if len(in.FeedV4) > 0 {
+		writeDropRule(b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
+	}
+	if len(in.FeedV6) > 0 {
+		writeDropRule(b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
+	}
+	switch in.Config.GeoIPMode {
+	case "allow":
+		if len(in.GeoV4) > 0 {
+			writeDropRule(b, "ip saddr != @geo_v4", "cnt_geo_v4", "geo", in.Config)
+		}
+		if len(in.GeoV6) > 0 {
+			writeDropRule(b, "ip6 saddr != @geo_v6", "cnt_geo_v6", "geo", in.Config)
+		}
+	case "block":
+		if len(in.GeoV4) > 0 {
+			writeDropRule(b, "ip saddr @geo_v4", "cnt_geo_v4", "geo", in.Config)
+		}
+		if len(in.GeoV6) > 0 {
+			writeDropRule(b, "ip6 saddr @geo_v6", "cnt_geo_v6", "geo", in.Config)
+		}
+	}
+	writeDropRule(b, "ip saddr @nginx_ban_v4", "cnt_nginx_v4", "nginx", in.Config)
+	writeDropRule(b, "ip6 saddr @nginx_ban_v6", "cnt_nginx_v6", "nginx", in.Config)
+	if len(tcpExempt) > 0 {
+		fmt.Fprintf(b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
+	}
+	if len(udpExempt) > 0 {
+		fmt.Fprintf(b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
+	}
+	writeDropRule(b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
+	writeDropRule(b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
+}
+
+func mergeTCPExemptPorts(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, p := range base {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, raw := range extra {
+		s := strings.TrimSpace(raw)
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > 65535 {
+			continue
+		}
+		norm := strconv.Itoa(n)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out
 }
 
 func computeScanRate(threshold, windowSec int) (ratePerMin int, burst int) {
