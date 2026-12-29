@@ -288,6 +288,7 @@ return baseclass.extend({
 			o = ls.option(form.MultiValue, 'burst_statuses', '触发状态码');
 			o.depends({ enabled: '1', burst_enabled: '1' });
 			o.retain = true;
+			o.rmempty = false;
 			o.widget = 'checkbox';
 			o.value('400', '400');
 			o.value('401', '401');
@@ -296,11 +297,27 @@ return baseclass.extend({
 			o.value('429', '429');
 			o.value('444', '444');
 			o.default = [ '401', '403', '429', '444' ];
+			o.cfgvalue = function(section_id) {
+				var cur = uci.get('guardlab', section_id, 'burst_statuses');
+				if (Array.isArray(cur)) return cur.map(String);
+				if (typeof cur === 'string' && cur.trim() !== '')
+					return cur.trim().split(/\s+/);
+				return this.default.slice();
+			};
+			o.write = function(section_id, formvalue) {
+				var list = Array.isArray(formvalue)
+					? formvalue
+					: (typeof formvalue === 'string' && formvalue.trim() !== '' ? formvalue.trim().split(/\s+/) : []);
+				var clean = list.map(function(v) { return String(v || '').trim(); }).filter(Boolean);
+				uci.set('guardlab', section_id, 'burst_statuses', clean);
+			};
 			o.validate = function(section_id, value) {
 				var masterOn = this.section.formvalue(section_id, 'enabled');
 				var burstOn = this.section.formvalue(section_id, 'burst_enabled');
 				if (masterOn !== '1' || burstOn !== '1') return true;
-				var list = Array.isArray(value) ? value : (value ? [ value ] : []);
+				var list = Array.isArray(value)
+					? value
+					: (typeof value === 'string' && value.trim() !== '' ? value.trim().split(/\s+/) : []);
 				if (!list.length)
 					return '启用异常突发封禁时至少需选择一个状态码。';
 				return true;

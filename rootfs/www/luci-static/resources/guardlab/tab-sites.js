@@ -138,6 +138,7 @@ return baseclass.extend({
 
 		o = s.taboption('basic', form.DynamicList, 'domains', '域名');
 		o.placeholder = 'app.example.com';
+		o.rmempty = false;
 		o.textvalue = function(section_id) {
 			var list = toArray(uci.get('guardlab', section_id, 'domains'));
 			return list.length ? list.join(', ') : '-';
@@ -216,6 +217,7 @@ return baseclass.extend({
 		certPathOpt.modalonly = true;
 		certPathOpt.depends('tls', '1');
 		certPathOpt.retain = true;
+		certPathOpt.rmempty = false;
 		certPathOpt.placeholder = '/etc/ssl/acme/example.com.fullchain.crt';
 		certPathOpt.validate = function(section_id, value) {
 			var tlsOn = this.section.formvalue(section_id, 'tls');
@@ -230,6 +232,7 @@ return baseclass.extend({
 		keyPathOpt.modalonly = true;
 		keyPathOpt.depends('tls', '1');
 		keyPathOpt.retain = true;
+		keyPathOpt.rmempty = false;
 		keyPathOpt.placeholder = '/etc/ssl/acme/example.com.key';
 		keyPathOpt.validate = function(section_id, value) {
 			var tlsOn = this.section.formvalue(section_id, 'tls');
@@ -309,6 +312,7 @@ return baseclass.extend({
 		o.depends('access_scope', 'public');
 		o.depends('access_scope', 'allowlist_only');
 		o.retain = true;
+		o.rmempty = false;
 		o.placeholder = '192.168.18.0/24';
 		o.validate = function(section_id, value) {
 			var list = toArray(value).map(function(v) { return String(v || '').trim(); }).filter(Boolean);

@@ -75,7 +75,7 @@ var callLuciEntryGet = rpc.declare({
 	expect: {}
 });
 
-var callLuciEntrySet = rpc.declare({
+var callLuciEntrySetRaw = rpc.declare({
 	object: 'luci.guardlab',
 	method: 'luci_entry_set',
 	params: [
@@ -92,6 +92,22 @@ var callLuciEntrySet = rpc.declare({
 	],
 	expect: {}
 });
+
+function callLuciEntrySet(payload) {
+	payload = payload || {};
+	return callLuciEntrySetRaw(
+		payload.listen_ip,
+		payload.ipv6,
+		payload.http_enabled,
+		payload.http_port,
+		payload.https_enabled,
+		payload.https_port,
+		payload.cert_path,
+		payload.key_path,
+		payload.redirect_https,
+		payload.lan_only
+	);
+}
 
 var callListCerts = rpc.declare({
 	object: 'luci.guardlab',
@@ -304,7 +320,7 @@ return view.extend({
 					flags.firewall = true;
 				} else if (sid === 'linkage') {
 					flags.linkage = true;
-				} else if (siteIDs[sid] || (op === 'add' && opt === 'site') || op === 'order') {
+				} else if (siteIDs[sid] || (op === 'add' && opt === 'site') || op === 'order' || ((op === 'remove' || op === 'set') && !!sid)) {
 					flags.sites = true;
 				}
 			});
