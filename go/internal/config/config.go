@@ -668,14 +668,28 @@ func parseNginxListen(raw string) (ip string, port int, isIPv6 bool, isSSL bool,
 	}
 
 	if strings.HasPrefix(addrPort, "[") {
-		isIPv6 = true
 		end := strings.IndexByte(addrPort, ']')
 		if end < 0 {
 			return "", 0, false, false, false
 		}
+		host := addrPort[1:end]
+		if host != "" {
+			addr, err := netip.ParseAddr(host)
+			if err != nil || !addr.Is6() || addr.Zone() != "" {
+				return "", 0, false, false, false
+			}
+			if addr.IsUnspecified() {
+				isIPv6 = true
+				host = ""
+			} else {
+				host = addr.String()
+			}
+		} else {
+			isIPv6 = true
+		}
 		rest := addrPort[end+1:]
 		if rest == "" {
-			return "", defaultPort, true, isSSL, true
+			return host, defaultPort, isIPv6, isSSL, true
 		}
 		if !strings.HasPrefix(rest, ":") {
 			return "", 0, false, false, false
@@ -684,7 +698,7 @@ func parseNginxListen(raw string) (ip string, port int, isIPv6 bool, isSSL bool,
 		if err != nil || p < 1 || p > 65535 {
 			return "", 0, false, false, false
 		}
-		return "", p, true, isSSL, true
+		return host, p, isIPv6, isSSL, true
 	}
 
 	if idx := strings.LastIndexByte(addrPort, ':'); idx >= 0 {

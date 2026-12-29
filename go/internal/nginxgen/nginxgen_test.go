@@ -723,6 +723,39 @@ config server 'custom_keep'
 			t.Errorf("dualRedirect UCI must omit restrict_locally and uci_manage_ssl:\n%s", out2)
 		}
 	})
+
+	t.Run("specific_ipv6_round_trip", func(t *testing.T) {
+		orig := `config main 'global'
+	option uci_enable 'true'
+
+config server '_lan'
+	list listen '[fd00::1]:80 default_server'
+	list server_name '_lan'
+	list include 'restrict_locally'
+	list include 'conf.d/*.locations'
+`
+		parsed, err := config.ParseNginxUCI(strings.NewReader(orig))
+		if err != nil {
+			t.Fatalf("ParseNginxUCI failed: %v", err)
+		}
+		rendered, err := RenderNginxUCI(parsed, orig)
+		if err != nil {
+			t.Fatalf("RenderNginxUCI failed: %v", err)
+		}
+		if !strings.Contains(rendered, "list listen '[fd00::1]:80 default_server'") {
+			t.Errorf("expected specific IPv6 listen line preserved:\n%s", rendered)
+		}
+		if strings.Contains(rendered, "list listen '80 default_server'") || strings.Contains(rendered, "list listen '[::]:80 default_server'") {
+			t.Errorf("specific IPv6 must not widen to wildcard listeners:\n%s", rendered)
+		}
+		reparsed, err := config.ParseNginxUCI(strings.NewReader(rendered))
+		if err != nil {
+			t.Fatalf("re-ParseNginxUCI failed: %v", err)
+		}
+		if reparsed != parsed {
+			t.Fatalf("round-trip mismatch: got %+v, want %+v", reparsed, parsed)
+		}
+	})
 }
 
 func TestApplySitesRollbackAndBootSafe(t *testing.T) {

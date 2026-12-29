@@ -31,11 +31,11 @@ func main() {
 		stageDir = flag.String("stage", "", "staged rootfs directory")
 		outPath  = flag.String("out", "", "output .apk path")
 		pkgName  = flag.String("name", "luci-app-guardlab", "package name")
-		pkgVer   = flag.String("version", "0.1.4-r1", "package version")
+		pkgVer   = flag.String("version", "2.0.0-r1", "package version")
 		pkgArch  = flag.String("arch", "x86_64", "package architecture")
-		pkgDesc  = flag.String("desc", "Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall", "package description")
+		pkgDesc  = flag.String("desc", "OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard", "package description")
 		pkgLic   = flag.String("license", "MIT", "package license")
-		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle", "space-separated dependencies")
+		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle nginx", "space-separated dependencies")
 	)
 	flag.Parse()
 
@@ -77,7 +77,7 @@ func main() {
 		"rm -f /tmp/luci-indexcache*",
 		"rm -rf /tmp/luci-modulecache/",
 		"/etc/init.d/rpcd restart >/dev/null 2>&1 || true",
-		"if [ \"$(uci -q get guardlab.main.enabled)\" = \"1\" ] && [ -x /etc/init.d/guardlab ]; then",
+		"if { [ \"$(uci -q get guardlab.main.enabled)\" = \"1\" ] || [ \"$(uci -q get guardlab.linkage.enabled || echo 1)\" = \"1\" ]; } && [ -x /etc/init.d/guardlab ]; then",
 		"\t/etc/init.d/guardlab reload >/dev/null || echo 'WARNING: GuardLab reload failed. Check guardlab-ctl status and retry /etc/init.d/guardlab reload.' >&2",
 		"fi",
 		"exit 0",

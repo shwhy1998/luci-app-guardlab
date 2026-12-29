@@ -460,3 +460,90 @@ config server '_lan'
 		}
 	})
 }
+
+func TestParseNginxUCISpecificIPv6RoundTrip(t *testing.T) {
+	t.Run("specific_ipv6_http", func(t *testing.T) {
+		raw := `
+config server '_lan'
+	list listen '[fd00::1]:80 default_server'
+	list server_name '_lan'
+	list include 'restrict_locally'
+	list include 'conf.d/*.locations'
+`
+		e, err := ParseNginxUCI(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("ParseNginxUCI failed: %v", err)
+		}
+		if e.ListenIP != "fd00::1" || e.IPv6 || !e.HTTPEnabled || e.HTTPPort != 80 || e.HTTPSEnabled || !e.LanOnly {
+			t.Fatalf("unexpected LuciEntryConfig: %+v", e)
+		}
+		if err := ValidateLuciEntry(e); err != nil {
+			t.Errorf("expected valid LuciEntryConfig, got %v", err)
+		}
+	})
+
+	t.Run("specific_ipv6_https_and_redirect_canonicalized", func(t *testing.T) {
+		raw := `
+config server '_lan'
+	list listen '[FD00:0000::1]:8443 ssl default_server'
+	list server_name '_lan'
+	list include 'conf.d/*.locations'
+	option ssl_certificate '/etc/ssl/acme/router.crt'
+	option ssl_certificate_key '/etc/ssl/acme/router.key'
+
+config server '_redirect2ssl'
+	list listen '[fd00::1]:8080'
+	option server_name '_redirect2ssl'
+	option return '302 https://$host:8443$request_uri'
+`
+		e, err := ParseNginxUCI(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("ParseNginxUCI failed: %v", err)
+		}
+		if e.ListenIP != "fd00::1" || e.IPv6 || !e.HTTPEnabled || e.HTTPPort != 8080 || !e.HTTPSEnabled || e.HTTPSPort != 8443 || !e.RedirectHTTPS || e.LanOnly {
+			t.Fatalf("unexpected LuciEntryConfig: %+v", e)
+		}
+	})
+
+	t.Run("wildcard_ipv6_https", func(t *testing.T) {
+		raw := `
+config server '_lan'
+	list listen '[::]:443 ssl default_server'
+	list server_name '_lan'
+	list include 'restrict_locally'
+	list include 'conf.d/*.locations'
+	option ssl_certificate '/etc/ssl/acme/router.crt'
+	option ssl_certificate_key '/etc/ssl/acme/router.key'
+`
+		e, err := ParseNginxUCI(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("ParseNginxUCI failed: %v", err)
+		}
+		if e.ListenIP != "" || !e.IPv6 || e.HTTPEnabled || !e.HTTPSEnabled || e.HTTPSPort != 443 || !e.LanOnly {
+			t.Fatalf("unexpected LuciEntryConfig: %+v", e)
+		}
+	})
+
+	t.Run("unspecified_ipv6_expanded_and_invalid_bracketed", func(t *testing.T) {
+		ip, port, isIPv6, isSSL, ok := parseNginxListen("[0:0:0:0:0:0:0:0]:80 default_server")
+		if !ok || ip != "" || port != 80 || !isIPv6 || isSSL {
+			t.Errorf("expanded unspecified IPv6 got (%q, %d, %v, %v, %v)", ip, port, isIPv6, isSSL, ok)
+		}
+		ip, port, isIPv6, isSSL, ok = parseNginxListen("[]:80")
+		if !ok || ip != "" || port != 80 || !isIPv6 || isSSL {
+			t.Errorf("empty bracket IPv6 got (%q, %d, %v, %v, %v)", ip, port, isIPv6, isSSL, ok)
+		}
+		for _, bad := range []string{"[not-ip]:80", "[fe80::1%eth0]:80", "[192.168.1.1]:80"} {
+			if _, _, _, _, ok := parseNginxListen(bad); ok {
+				t.Errorf("expected parseNginxListen(%q) to reject invalid host", bad)
+			}
+		}
+	})
+
+	t.Run("specific_ipv6_default_port", func(t *testing.T) {
+		ip, port, isIPv6, isSSL, ok := parseNginxListen("[fd00::1] ssl")
+		if !ok || ip != "fd00::1" || port != 443 || isIPv6 || !isSSL {
+			t.Errorf("specific IPv6 default port got (%q, %d, %v, %v, %v)", ip, port, isIPv6, isSSL, ok)
+		}
+	})
+}
