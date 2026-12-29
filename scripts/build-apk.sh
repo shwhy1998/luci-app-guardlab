@@ -2,12 +2,12 @@
 set -eu
 
 PKG_NAME="luci-app-guardlab"
-PKG_VERSION="${PKG_VERSION:-0.1.4}"
+PKG_VERSION="${PKG_VERSION:-2.0.0}"
 PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_ARCH="${PKG_ARCH:-x86_64}"
-PKG_DESC="Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall"
+PKG_DESC="OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard"
 PKG_LICENSE="MIT"
-PKG_DEPENDS="luci-base rpcd-mod-ucode ca-bundle"
+PKG_DEPENDS="luci-base rpcd-mod-ucode ca-bundle nginx"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -38,12 +38,18 @@ chmod 644 \
     "$STAGE_DIR/usr/share/rpcd/ucode/luci.guardlab" \
     "$STAGE_DIR/usr/share/luci/menu.d/luci-app-guardlab.json" \
     "$STAGE_DIR/usr/share/rpcd/acl.d/luci-app-guardlab.json" \
-    "$STAGE_DIR/www/luci-static/resources/view/guardlab/main.js"
+    "$STAGE_DIR/www/luci-static/resources/view/guardlab/main.js" \
+    "$STAGE_DIR/www/luci-static/resources/guardlab"/*.js
 
 echo "[3/4] Running syntax checks..."
 sh -n "$STAGE_DIR/etc/init.d/guardlab"
 sh -n "$STAGE_DIR/etc/hotplug.d/iface/96-guardlab"
 sh -n "$STAGE_DIR/etc/uci-defaults/99-guardlab-init"
+if command -v node >/dev/null 2>&1; then
+    for js_file in "$STAGE_DIR/www/luci-static/resources/view/guardlab/main.js" "$STAGE_DIR/www/luci-static/resources/guardlab"/*.js; do
+        node --check "$js_file"
+    done
+fi
 
 echo "[4/4] Packaging APK..."
 rm -f "$OUT_APK"
