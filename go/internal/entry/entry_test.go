@@ -1065,3 +1065,44 @@ func TestConfirmWithProof(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultValidateCertRejectsNotYetValid(t *testing.T) {
+	dir := t.TempDir()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "future.example.test"},
+		DNSNames:     []string{"future.example.test"},
+		NotBefore:    now.Add(48 * time.Hour),
+		NotAfter:     now.Add(30 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPath := filepath.Join(dir, "future.crt")
+	keyPath := filepath.Join(dir, "future.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	err = defaultValidateCert(certPath, keyPath)
+	var entryErr *EntryError
+	if !errors.As(err, &entryErr) {
+		t.Fatalf("expected *EntryError, got %v", err)
+	}
+	if entryErr.Code != "CERT_NOT_YET_VALID" {
+		t.Fatalf("Code = %q, want CERT_NOT_YET_VALID", entryErr.Code)
+	}
+}

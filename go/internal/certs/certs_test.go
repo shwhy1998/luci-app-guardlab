@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -762,6 +763,92 @@ func TestValidatePairUsable(t *testing.T) {
 		assertNoPrivateKeyMaterial(t, missingInfo, missingErr)
 		if missingInfo.Status != StatusUnreadable {
 			t.Errorf("Status = %q, want %q", missingInfo.Status, StatusUnreadable)
+		}
+	})
+}
+
+func TestValidatePairFileGuards(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("oversized cert and key rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		big := make([]byte, maxCertFileBytes+1)
+		bigCert := filepath.Join(dir, "big.crt")
+		bigKey := filepath.Join(dir, "big.key")
+		writeTestFile(t, bigCert, big)
+		writeTestFile(t, bigKey, []byte("small"))
+
+		info, err := ValidatePair(bigCert, bigKey)
+		if err == nil {
+			t.Fatal("expected error for oversized certificate file")
+		}
+		assertNoPrivateKeyMaterial(t, info, err)
+		if !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Errorf("unexpected error: %v", err)
+		}
+
+		smallCert := filepath.Join(dir, "small.crt")
+		writeTestFile(t, smallCert, []byte("small"))
+		writeTestFile(t, bigKey, big)
+		info, err = ValidatePair(smallCert, bigKey)
+		if err == nil {
+			t.Fatal("expected error for oversized key file")
+		}
+		assertNoPrivateKeyMaterial(t, info, err)
+		if !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("symlink to valid pair allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath, keyPath, err := testutil.GenerateSelfSignedCert(
+			dir,
+			"symlink.example.test",
+			[]string{"symlink.example.test"},
+			now.Add(-time.Hour),
+			now.Add(30*24*time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("GenerateSelfSignedCert: %v", err)
+		}
+		linkCert := filepath.Join(dir, "link.crt")
+		linkKey := filepath.Join(dir, "link.key")
+		if err := os.Symlink(certPath, linkCert); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation not permitted on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink cert: %v", err)
+		}
+		if err := os.Symlink(keyPath, linkKey); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation not permitted on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink key: %v", err)
+		}
+		info, err := ValidatePair(linkCert, linkKey)
+		if err != nil {
+			t.Fatalf("ValidatePair symlink failed: %v", err)
+		}
+		if !info.KeyMatch || info.Status != StatusValid {
+			t.Errorf("unexpected symlink cert info: %+v", info)
+		}
+	})
+
+	t.Run("non-regular device rejected on unix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix device test")
+		}
+		dir := t.TempDir()
+		keyPath := filepath.Join(dir, "dummy.key")
+		writeTestFile(t, keyPath, []byte("dummy"))
+		info, err := ValidatePair("/dev/null", keyPath)
+		if err == nil {
+			t.Fatal("expected error for /dev/null")
+		}
+		assertNoPrivateKeyMaterial(t, info, err)
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("unexpected error: %v", err)
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"strings"
@@ -53,18 +54,27 @@ func FromBytes(raw []byte) (*DB, error) {
 		return nil, errors.New("mmdb metadata is not a map")
 	}
 
-	nodeCount := toUint32(meta["node_count"])
-	recordSize := uint16(toUint32(meta["record_size"]))
-	ipVersion := uint16(toUint32(meta["ip_version"]))
-	if nodeCount == 0 || (recordSize != 24 && recordSize != 28 && recordSize != 32) {
-		return nil, fmt.Errorf("invalid mmdb metadata: node_count=%d record_size=%d", nodeCount, recordSize)
+	nodeCount64, okNC := toUint64(meta["node_count"])
+	recordSize64, okRS := toUint64(meta["record_size"])
+	ipVersion64, okIV := toUint64(meta["ip_version"])
+	if !okNC || nodeCount64 == 0 || nodeCount64 > math.MaxUint32 ||
+		!okRS || (recordSize64 != 24 && recordSize64 != 28 && recordSize64 != 32) ||
+		!okIV || (ipVersion64 != 4 && ipVersion64 != 6) {
+		return nil, fmt.Errorf("invalid mmdb metadata: node_count=%v record_size=%v ip_version=%v", meta["node_count"], meta["record_size"], meta["ip_version"])
 	}
-	nodeBytes := uint32(recordSize) * 2 / 8
-	treeSize := nodeCount * nodeBytes
-	dataStart := treeSize + 16
-	if uint64(dataStart) > uint64(len(raw)) {
+	nodeBytes64 := recordSize64 * 2 / 8
+	treeSize64 := nodeCount64 * nodeBytes64
+	dataStart64 := treeSize64 + 16
+	if dataStart64 > uint64(len(raw)) || dataStart64 > math.MaxUint32 {
 		return nil, errors.New("mmdb truncated before data section")
 	}
+
+	nodeCount := uint32(nodeCount64)
+	recordSize := uint16(recordSize64)
+	ipVersion := uint16(ipVersion64)
+	nodeBytes := uint32(nodeBytes64)
+	treeSize := uint32(treeSize64)
+	dataStart := uint32(dataStart64)
 
 	db := &DB{
 		data:       raw,
@@ -148,13 +158,15 @@ func (db *DB) lookupRecord(ipStr string) (string, map[string]any) {
 		bit := (ipBytes[i/8] >> uint(7-(i%8))) & 1
 		node = db.readNode(node, bit)
 	}
-	if node <= db.nodeCount {
+	if uint64(node) < uint64(db.nodeCount)+16 {
 		return "", nil
 	}
-	offset := int(db.dataStart) + int(node-db.nodeCount-16)
-	if offset < int(db.dataStart) || offset >= len(db.data) {
+	rel := uint64(node) - uint64(db.nodeCount) - 16
+	off64 := uint64(db.dataStart) + rel
+	if off64 < uint64(db.dataStart) || off64 >= uint64(len(db.data)) {
 		return "", nil
 	}
+	offset := int(off64)
 	val, _, err := decodeValue(db.data, offset, int(db.dataStart), 0)
 	if err != nil {
 		return "", nil
@@ -244,14 +256,17 @@ func extractZHName(rec map[string]any, key string) string {
 	return ""
 }
 
-func toUint32(v any) uint32 {
+func toUint64(v any) (uint64, bool) {
 	switch n := v.(type) {
 	case uint64:
-		return uint32(n)
+		return n, true
 	case int64:
-		return uint32(n)
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
 	default:
-		return 0
+		return 0, false
 	}
 }
 
@@ -333,22 +348,22 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 
 	switch typeNum {
 	case 2: // UTF-8 string
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb string EOF")
 		}
 		return string(buf[pos : pos+size]), pos + size, nil
 	case 3: // double
-		if pos+8 > len(buf) {
+		if 8 > len(buf)-pos {
 			return nil, pos, errors.New("mmdb double EOF")
 		}
 		return nil, pos + 8, nil
 	case 4: // bytes
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb bytes EOF")
 		}
 		return buf[pos : pos+size], pos + size, nil
 	case 5, 6, 9: // uint16, uint32, uint64
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb uint EOF")
 		}
 		var v uint64
@@ -357,7 +372,14 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 		}
 		return v, pos + size, nil
 	case 7: // map
-		m := make(map[string]any, size)
+		if size < 0 || size*2 > len(buf)-pos {
+			return nil, pos, errors.New("mmdb map EOF")
+		}
+		prealloc := size
+		if prealloc > 64 {
+			prealloc = 64
+		}
+		m := make(map[string]any, prealloc)
 		for i := 0; i < size; i++ {
 			k, nextPos, err := decodeValue(buf, pos, base, depth+1)
 			if err != nil {
@@ -374,7 +396,7 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 		}
 		return m, pos, nil
 	case 8: // int32
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb int32 EOF")
 		}
 		var v int64
@@ -383,12 +405,19 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 		}
 		return v, pos + size, nil
 	case 10: // uint128
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb uint128 EOF")
 		}
 		return nil, pos + size, nil
 	case 11: // array
-		arr := make([]any, 0, size)
+		if size < 0 || size > len(buf)-pos {
+			return nil, pos, errors.New("mmdb array EOF")
+		}
+		prealloc := size
+		if prealloc > 64 {
+			prealloc = 64
+		}
+		arr := make([]any, 0, prealloc)
 		for i := 0; i < size; i++ {
 			v, nextPos, err := decodeValue(buf, pos, base, depth+1)
 			if err != nil {
@@ -401,12 +430,12 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 	case 14: // boolean
 		return size != 0, pos, nil
 	case 15: // float
-		if pos+4 > len(buf) {
+		if 4 > len(buf)-pos {
 			return nil, pos, errors.New("mmdb float EOF")
 		}
 		return nil, pos + 4, nil
 	default:
-		if pos+size > len(buf) {
+		if size < 0 || size > len(buf)-pos {
 			return nil, pos, errors.New("mmdb unknown type EOF")
 		}
 		return nil, pos + size, nil
@@ -416,79 +445,79 @@ func decodeValue(buf []byte, pos int, base int, depth int) (any, int, error) {
 var countryNamesZH = map[string]string{
 	"PRIVATE": "内网",
 	"CN":      "中国",
-	"HK":         "香港",
-	"MO":         "澳门",
-	"TW":         "台湾",
-	"US":         "美国",
-	"JP":         "日本",
-	"SG":         "新加坡",
-	"KR":         "韩国",
-	"DE":         "德国",
-	"GB":         "英国",
-	"FR":         "法国",
-	"NL":         "荷兰",
-	"RU":         "俄罗斯",
-	"IN":         "印度",
-	"BR":         "巴西",
-	"CA":         "加拿大",
-	"AU":         "澳大利亚",
-	"VN":         "越南",
-	"ID":         "印度尼西亚",
-	"TH":         "泰国",
-	"MY":         "马来西亚",
-	"PH":         "菲律宾",
-	"UA":         "乌克兰",
-	"PL":         "波兰",
-	"IT":         "意大利",
-	"ES":         "西班牙",
-	"SE":         "瑞典",
-	"CH":         "瑞士",
-	"TR":         "土耳其",
-	"IR":         "伊朗",
-	"ZA":         "南非",
-	"MX":         "墨西哥",
-	"AR":         "阿根廷",
-	"CL":         "智利",
-	"CO":         "哥伦比亚",
-	"RO":         "罗马尼亚",
-	"BG":         "保加利亚",
-	"CZ":         "捷克",
-	"FI":         "芬兰",
-	"NO":         "挪威",
-	"IE":         "爱尔兰",
-	"BE":         "比利时",
-	"AT":         "奥地利",
-	"DK":         "丹麦",
-	"PT":         "葡萄牙",
-	"GR":         "希腊",
-	"HU":         "匈牙利",
-	"PK":         "巴基斯坦",
-	"BD":         "孟加拉",
-	"IL":         "以色列",
-	"AE":         "阿联酋",
-	"SA":         "沙特",
-	"EG":         "埃及",
-	"KZ":         "哈萨克斯坦",
-	"NZ":         "新西兰",
-	"SC":         "塞舌尔",
-	"PA":         "巴拿马",
-	"BZ":         "伯利兹",
-	"VG":         "英属维尔京群岛",
-	"CW":         "库拉索",
-	"CY":         "塞浦路斯",
-	"MT":         "马耳他",
-	"IS":         "冰岛",
-	"BY":         "白俄罗斯",
-	"GE":         "格鲁吉亚",
-	"LT":         "立陶宛",
-	"LV":         "拉脱维亚",
-	"EE":         "爱沙尼亚",
-	"LU":         "卢森堡",
-	"MD":         "摩尔多瓦",
-	"SK":         "斯洛伐克",
-	"RS":         "塞尔维亚",
-	"HR":         "克罗地亚",
-	"SI":         "斯洛文尼亚",
+	"HK":      "香港",
+	"MO":      "澳门",
+	"TW":      "台湾",
+	"US":      "美国",
+	"JP":      "日本",
+	"SG":      "新加坡",
+	"KR":      "韩国",
+	"DE":      "德国",
+	"GB":      "英国",
+	"FR":      "法国",
+	"NL":      "荷兰",
+	"RU":      "俄罗斯",
+	"IN":      "印度",
+	"BR":      "巴西",
+	"CA":      "加拿大",
+	"AU":      "澳大利亚",
+	"VN":      "越南",
+	"ID":      "印度尼西亚",
+	"TH":      "泰国",
+	"MY":      "马来西亚",
+	"PH":      "菲律宾",
+	"UA":      "乌克兰",
+	"PL":      "波兰",
+	"IT":      "意大利",
+	"ES":      "西班牙",
+	"SE":      "瑞典",
+	"CH":      "瑞士",
+	"TR":      "土耳其",
+	"IR":      "伊朗",
+	"ZA":      "南非",
+	"MX":      "墨西哥",
+	"AR":      "阿根廷",
+	"CL":      "智利",
+	"CO":      "哥伦比亚",
+	"RO":      "罗马尼亚",
+	"BG":      "保加利亚",
+	"CZ":      "捷克",
+	"FI":      "芬兰",
+	"NO":      "挪威",
+	"IE":      "爱尔兰",
+	"BE":      "比利时",
+	"AT":      "奥地利",
+	"DK":      "丹麦",
+	"PT":      "葡萄牙",
+	"GR":      "希腊",
+	"HU":      "匈牙利",
+	"PK":      "巴基斯坦",
+	"BD":      "孟加拉",
+	"IL":      "以色列",
+	"AE":      "阿联酋",
+	"SA":      "沙特",
+	"EG":      "埃及",
+	"KZ":      "哈萨克斯坦",
+	"NZ":      "新西兰",
+	"SC":      "塞舌尔",
+	"PA":      "巴拿马",
+	"BZ":      "伯利兹",
+	"VG":      "英属维尔京群岛",
+	"CW":      "库拉索",
+	"CY":      "塞浦路斯",
+	"MT":      "马耳他",
+	"IS":      "冰岛",
+	"BY":      "白俄罗斯",
+	"GE":      "格鲁吉亚",
+	"LT":      "立陶宛",
+	"LV":      "拉脱维亚",
+	"EE":      "爱沙尼亚",
+	"LU":      "卢森堡",
+	"MD":      "摩尔多瓦",
+	"SK":      "斯洛伐克",
+	"RS":      "塞尔维亚",
+	"HR":      "克罗地亚",
+	"SI":      "斯洛文尼亚",
 }
 
 // FormatCountry formats an ISO country code into a clean Chinese name.
