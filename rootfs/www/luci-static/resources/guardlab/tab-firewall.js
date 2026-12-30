@@ -1027,7 +1027,6 @@ return baseclass.extend({
 		updateStatus(lastStatus);
 		if (lastFeeds)
 			updateFeeds(lastFeeds);
-		refreshListConflicts();
 
 		return {
 			map: map,

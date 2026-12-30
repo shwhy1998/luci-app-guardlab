@@ -653,7 +653,9 @@ return baseclass.extend({
 		function renderMap() {
 			return map.render().then(function(mapNode) {
 				stripNestedMapStyle(mapNode);
-				dom.content(mapHost, [ mapNode ]);
+				// LuCI reuses map.root. Replacing it with itself drops its widget bindings.
+				if (mapNode.parentNode !== mapHost)
+					dom.content(mapHost, [ mapNode ]);
 				syncLiveUI();
 				updateConfirmedDisplay();
 				renderPendingBar();
