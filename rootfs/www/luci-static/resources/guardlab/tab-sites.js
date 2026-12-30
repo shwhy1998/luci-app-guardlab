@@ -154,7 +154,7 @@ return baseclass.extend({
 			return true;
 		};
 
-		o = s.taboption('basic', form.Value, 'listen_ip', '监听 IP（可选）', '留空监听全部地址。');
+		o = s.taboption('basic', form.Value, 'listen_ip', '监听 IP', '留空监听全部地址。');
 		o.modalonly = true;
 		o.placeholder = '留空监听全部地址';
 		o.validate = function(section_id, value) {

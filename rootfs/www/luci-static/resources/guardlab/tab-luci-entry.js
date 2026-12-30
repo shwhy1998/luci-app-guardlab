@@ -62,6 +62,22 @@ function formRow(label, field, descr, id) {
 	return E('div', attrs, children);
 }
 
+function inlineCheck(checkbox, text) {
+	return E('label', {
+		style: 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal;'
+	}, [
+		checkbox,
+		E('span', {}, text)
+	]);
+}
+
+function previewRow(label, contentNode) {
+	return E('tr', { 'class': 'tr' }, [
+		E('td', { 'class': 'td left', style: 'width:28%;' }, label),
+		E('td', { 'class': 'td left' }, [ contentNode ])
+	]);
+}
+
 return baseclass.extend({
 	createPanel: function(opts) {
 		var callLuciEntrySet = opts.callLuciEntrySet;
@@ -76,10 +92,13 @@ return baseclass.extend({
 		var lanWarnBox = E('div', { 'class': 'alert-message warning', style: 'display:none;' }, [
 			E('p', {}, '警告：已关闭“仅限局域网访问”。LuCI 管理入口将允许来自局域网以外的访问，请确认防火墙策略与 HTTPS 证书配置安全。')
 		]);
+		var previewBox = E('span', { style: 'font-variant-numeric:tabular-nums;' });
+		var policyBox = E('span', {});
 
 		var listenIpInput = E('input', {
 			type: 'text',
 			'class': 'cbi-input-text',
+			style: 'width:240px;max-width:100%;font-variant-numeric:tabular-nums;',
 			placeholder: '留空监听全部地址，如 192.168.18.1'
 		});
 		var ipv6Check = E('input', { type: 'checkbox' });
@@ -87,6 +106,7 @@ return baseclass.extend({
 		var httpPortInput = E('input', {
 			type: 'number',
 			'class': 'cbi-input-text',
+			style: 'width:96px;font-variant-numeric:tabular-nums;',
 			min: '1',
 			max: '65535',
 			placeholder: '80'
@@ -95,6 +115,7 @@ return baseclass.extend({
 		var httpsPortInput = E('input', {
 			type: 'number',
 			'class': 'cbi-input-text',
+			style: 'width:96px;font-variant-numeric:tabular-nums;',
 			min: '1',
 			max: '65535',
 			placeholder: '443'
@@ -104,10 +125,49 @@ return baseclass.extend({
 		var redirectCheck = E('input', { type: 'checkbox' });
 		var lanOnlyCheck = E('input', { type: 'checkbox' });
 
-		var httpPortRow = formRow('HTTP 端口', httpPortInput, '范围 1–65535，不可与 HTTPS 端口或反代站点端口冲突。');
-		var httpsPortRow = formRow('HTTPS 端口', httpsPortInput, '范围 1–65535，不可与 HTTP 端口或反代站点端口冲突。');
-		var certRow = formRow('ACME 证书', E('div', {}, [ certSelect, certMetaBox ]), '来自 /etc/ssl/acme 的证书元数据，不会读取或回传私钥内容。');
-		var redirectRow = formRow('HTTP 跳转 HTTPS', redirectCheck, '仅在同时启用 HTTP 与 HTTPS 时生效。');
+		var ipv6Row = formRow(
+			'监听 IPv6',
+			inlineCheck(ipv6Check, '同时监听 [::]（IPv6 全地址）'),
+			null
+		);
+		var httpPortWrap = E('span', {
+			style: 'display:inline-flex;align-items:center;gap:6px;'
+		}, [
+			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '端口'),
+			httpPortInput
+		]);
+		var httpsPortWrap = E('span', {
+			style: 'display:inline-flex;align-items:center;gap:6px;'
+		}, [
+			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '端口'),
+			httpsPortInput
+		]);
+		var httpRow = formRow(
+			'HTTP',
+			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;' }, [
+				inlineCheck(httpCheck, '启用 HTTP'),
+				httpPortWrap
+			]),
+			'端口范围 1–65535，不可与 HTTPS 或反代站点端口冲突。'
+		);
+		var httpsRow = formRow(
+			'HTTPS',
+			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;' }, [
+				inlineCheck(httpsCheck, '启用 HTTPS'),
+				httpsPortWrap
+			]),
+			null
+		);
+		var certRow = formRow(
+			'ACME 证书',
+			E('div', {}, [ certSelect, certMetaBox ]),
+			'仅读取 /etc/ssl/acme 元数据，不返回私钥内容。'
+		);
+		var redirectRow = formRow(
+			'HTTP 跳转 HTTPS',
+			inlineCheck(redirectCheck, '自动将 HTTP 请求 302 重定向至 HTTPS'),
+			null
+		);
 
 		var saveBtn = E('button', {
 			type: 'button',
@@ -180,14 +240,48 @@ return baseclass.extend({
 			updateCertMeta();
 		}
 
+		function updatePreview() {
+			var ip = listenIpInput.value.trim();
+			var host = !ip ? '*' : (ip.indexOf(':') !== -1 ? ('[' + ip + ']') : ip);
+			var httpOn = !!httpCheck.checked;
+			var httpsOn = !!httpsCheck.checked;
+			var httpPort = String(httpPortInput.value || '').trim() || '?';
+			var httpsPort = String(httpsPortInput.value || '').trim() || '?';
+			var suffix = (!ip && ipv6Check.checked) ? ' (IPv4 + IPv6)' : '';
+
+			if (!httpOn && !httpsOn) {
+				previewBox.setAttribute('style', 'color:#c00;font-weight:600;');
+				previewBox.textContent = '未启用任何协议（HTTP 与 HTTPS 至少需启用一项）';
+			} else {
+				previewBox.setAttribute('style', 'font-variant-numeric:tabular-nums;');
+				if (httpOn && httpsOn && redirectCheck.checked) {
+					previewBox.textContent = 'http://' + host + ':' + httpPort + ' → https://' + host + ':' + httpsPort + suffix;
+				} else {
+					var parts = [];
+					if (httpOn) parts.push('http://' + host + ':' + httpPort);
+					if (httpsOn) parts.push('https://' + host + ':' + httpsPort);
+					previewBox.textContent = parts.join(' · ') + suffix;
+				}
+			}
+
+			policyBox.textContent = lanOnlyCheck.checked
+				? '仅限局域网（restrict_locally）'
+				: '允许外部访问（已关闭 restrict_locally）';
+		}
+
 		function syncVisibility() {
-			httpPortRow.style.display = httpCheck.checked ? '' : 'none';
-			httpsPortRow.style.display = httpsCheck.checked ? '' : 'none';
+			var hasListenIp = listenIpInput.value.trim() !== '';
+			ipv6Row.style.display = hasListenIp ? 'none' : '';
+			httpPortWrap.style.display = httpCheck.checked ? 'inline-flex' : 'none';
+			httpPortInput.disabled = !httpCheck.checked;
+			httpsPortWrap.style.display = httpsCheck.checked ? 'inline-flex' : 'none';
+			httpsPortInput.disabled = !httpsCheck.checked;
 			certRow.style.display = httpsCheck.checked ? '' : 'none';
 			redirectRow.style.display = (httpCheck.checked && httpsCheck.checked) ? '' : 'none';
 			if (!(httpCheck.checked && httpsCheck.checked))
 				redirectCheck.checked = false;
 			lanWarnBox.style.display = lanOnlyCheck.checked ? 'none' : '';
+			updatePreview();
 		}
 
 		function applyEntry(entry) {
@@ -293,7 +387,7 @@ return baseclass.extend({
 
 			var payload = {
 				listen_ip: listenIP,
-				ipv6: !!ipv6Check.checked,
+				ipv6: !listenIP && !!ipv6Check.checked,
 				http_enabled: httpEnabled,
 				http_port: httpEnabled ? httpPort : (isNaN(httpPort) ? 80 : httpPort),
 				https_enabled: httpsEnabled,
@@ -333,8 +427,13 @@ return baseclass.extend({
 			});
 		}
 
+		listenIpInput.addEventListener('input', syncVisibility);
+		ipv6Check.addEventListener('change', updatePreview);
 		httpCheck.addEventListener('change', syncVisibility);
+		httpPortInput.addEventListener('input', updatePreview);
 		httpsCheck.addEventListener('change', syncVisibility);
+		httpsPortInput.addEventListener('input', updatePreview);
+		redirectCheck.addEventListener('change', updatePreview);
 		lanOnlyCheck.addEventListener('change', syncVisibility);
 		certSelect.addEventListener('change', updateCertMeta);
 		saveBtn.addEventListener('click', submit);
@@ -343,28 +442,51 @@ return baseclass.extend({
 		rebuildCertSelect(opts.initialCerts || [], opts.initialEntry && opts.initialEntry.cert_path || '', opts.initialEntry && opts.initialEntry.key_path || '');
 		applyEntry(opts.initialEntry || {});
 
-		var node = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
+		var headerSection = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
 			E('h3', { style: 'margin-top:0;' }, 'LuCI 管理入口'),
-			E('div', { 'class': 'cbi-section-descr' }, '管理 Nginx 的 _lan 监听配置，保存时自动执行配置校验与失败回滚；此页面独立保存，不使用底部统一保存按钮。'),
+			E('div', { 'class': 'cbi-section-descr' }, '管理 Nginx 的 _lan 监听配置，保存前自动执行 nginx -t 校验并在失败时回滚。'),
 			bannerBox,
 			lanWarnBox,
-			E('div', { 'class': 'cbi-section-node' }, [
-				formRow('监听 IP（可选）', listenIpInput, '留空监听全部地址；修改后请确认仍可访问管理界面。'),
-				formRow('启用 IPv6', ipv6Check, '同时监听 IPv6 地址（[::]）。'),
-				formRow('启用 HTTP', httpCheck, null),
-				httpPortRow,
-				formRow('启用 HTTPS', httpsCheck, null),
-				httpsPortRow,
-				certRow,
-				redirectRow,
-				formRow('仅限局域网访问', lanOnlyCheck, '开启时包含 restrict_locally，推荐保持开启。'),
-				E('div', { 'class': 'cbi-value' }, [
-					E('label', { 'class': 'cbi-value-title' }, '操作'),
-					E('div', { 'class': 'cbi-value-field' }, [
-						E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [ saveBtn, reloadBtn ])
-					])
-				])
+			E('table', { 'class': 'table', style: 'margin-bottom:0;' }, [
+				previewRow('生效入口预览', previewBox),
+				previewRow('访问策略', policyBox)
 			])
+		]);
+
+		var listenSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, '监听与访问控制'),
+			E('div', { 'class': 'cbi-section-node' }, [
+				formRow('监听 IP', listenIpInput, '留空监听全部地址；修改后请确认仍可访问管理界面。'),
+				ipv6Row,
+				formRow('仅限局域网访问', inlineCheck(lanOnlyCheck, '启用 restrict_locally，仅允许局域网访问（推荐）'), null)
+			])
+		]);
+
+		var protoSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, '协议与端口'),
+			E('div', { 'class': 'cbi-section-node' }, [
+				httpRow,
+				httpsRow,
+				certRow,
+				redirectRow
+			])
+		]);
+
+		var actionBar = E('div', {
+			style: 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid rgba(128,128,128,0.22);'
+		}, [
+			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '独立提交至 /etc/config/nginx，避免与防火墙或反代站点混提。'),
+			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [
+				reloadBtn,
+				saveBtn
+			])
+		]);
+
+		var node = E('div', { 'class': 'guardlab-luci-entry' }, [
+			headerSection,
+			listenSection,
+			protoSection,
+			actionBar
 		]);
 
 		return {
