@@ -1,5 +1,6 @@
 'use strict';
 'require baseclass';
+'require form';
 'require dom';
 'require ui';
 
@@ -12,9 +13,7 @@ function isValidListenIP(val) {
 			return n >= 0 && n <= 255 && String(n) === part;
 		});
 	}
-	if (val.indexOf(':') !== -1 && /^[0-9a-fA-F:]+$/.test(val))
-		return true;
-	return false;
+	return val.indexOf(':') !== -1 && /^[0-9a-fA-F:]+$/.test(val);
 }
 
 function parsePort(raw) {
@@ -49,33 +48,25 @@ function certMetaText(cert) {
 	return bits.join(' · ');
 }
 
-function formRow(label, field, descr, id) {
-	var children = [
-		E('label', { 'class': 'cbi-value-title' }, label),
-		E('div', { 'class': 'cbi-value-field' }, [
-			field,
-			descr ? E('div', { 'class': 'cbi-value-description' }, descr) : ''
-		])
-	];
-	var attrs = { 'class': 'cbi-value' };
-	if (id) attrs.id = id;
-	return E('div', attrs, children);
+function certSig(list) {
+	if (!Array.isArray(list)) return '';
+	return list.map(function(c) {
+		return [
+			c.name || '',
+			c.cert_path || '',
+			c.key_path || '',
+			c.days_left == null ? '' : c.days_left,
+			c.expired ? '1' : '0',
+			c.key_match ? '1' : '0'
+		].join('|');
+	}).join('\n');
 }
 
-function inlineCheck(checkbox, text) {
-	return E('label', {
-		style: 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal;'
-	}, [
-		checkbox,
-		E('span', {}, text)
-	]);
-}
-
-function previewRow(label, contentNode) {
-	return E('tr', { 'class': 'tr' }, [
-		E('td', { 'class': 'td left', style: 'width:28%;' }, label),
-		E('td', { 'class': 'td left' }, [ contentNode ])
-	]);
+function stripNestedMapStyle(node) {
+	if (!node) return node;
+	node.style.marginTop = '0';
+	node.style.paddingTop = '0';
+	return node;
 }
 
 return baseclass.extend({
@@ -86,100 +77,42 @@ return baseclass.extend({
 		var onUpdated = opts.onUpdated || function() {};
 
 		var certs = [];
+		var lastCertSig = '';
+		var currentCertPath = '';
+		var currentKeyPath = '';
 		var busy = false;
+		var previewEl = null;
+		var certMetaEl = null;
+		var loadError = '';
+
+		var entryData = {
+			entry: {
+				listen_ip: '',
+				ipv6: '0',
+				http_enabled: '1',
+				http_port: '80',
+				https_enabled: '0',
+				https_port: '443',
+				cert_choice: '',
+				redirect_https: '0',
+				lan_only: '1'
+			}
+		};
 
 		var bannerBox = E('div', { style: 'display:none;' });
 		var lanWarnBox = E('div', { 'class': 'alert-message warning', style: 'display:none;' }, [
 			E('p', {}, '警告：已关闭“仅限局域网访问”。LuCI 管理入口将允许来自局域网以外的访问，请确认防火墙策略与 HTTPS 证书配置安全。')
 		]);
-		var previewBox = E('span', { style: 'font-variant-numeric:tabular-nums;' });
-		var policyBox = E('span', {});
-
-		var listenIpInput = E('input', {
-			type: 'text',
-			'class': 'cbi-input-text',
-			style: 'width:240px;max-width:100%;font-variant-numeric:tabular-nums;',
-			placeholder: '留空监听全部地址，如 192.168.18.1'
-		});
-		var ipv6Check = E('input', { type: 'checkbox' });
-		var httpCheck = E('input', { type: 'checkbox' });
-		var httpPortInput = E('input', {
-			type: 'number',
-			'class': 'cbi-input-text',
-			style: 'width:96px;font-variant-numeric:tabular-nums;',
-			min: '1',
-			max: '65535',
-			placeholder: '80'
-		});
-		var httpsCheck = E('input', { type: 'checkbox' });
-		var httpsPortInput = E('input', {
-			type: 'number',
-			'class': 'cbi-input-text',
-			style: 'width:96px;font-variant-numeric:tabular-nums;',
-			min: '1',
-			max: '65535',
-			placeholder: '443'
-		});
-		var certSelect = E('select', { 'class': 'cbi-input-select' });
-		var certMetaBox = E('div', { 'class': 'cbi-value-description' });
-		var redirectCheck = E('input', { type: 'checkbox' });
-		var lanOnlyCheck = E('input', { type: 'checkbox' });
-
-		var ipv6Row = formRow(
-			'监听 IPv6',
-			inlineCheck(ipv6Check, '同时监听 [::]（IPv6 全地址）'),
-			null
-		);
-		var httpPortWrap = E('span', {
-			style: 'display:inline-flex;align-items:center;gap:6px;'
-		}, [
-			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '端口'),
-			httpPortInput
-		]);
-		var httpsPortWrap = E('span', {
-			style: 'display:inline-flex;align-items:center;gap:6px;'
-		}, [
-			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '端口'),
-			httpsPortInput
-		]);
-		var httpRow = formRow(
-			'HTTP',
-			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;' }, [
-				inlineCheck(httpCheck, '启用 HTTP'),
-				httpPortWrap
-			]),
-			'端口范围 1–65535，不可与 HTTPS 或反代站点端口冲突。'
-		);
-		var httpsRow = formRow(
-			'HTTPS',
-			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;' }, [
-				inlineCheck(httpsCheck, '启用 HTTPS'),
-				httpsPortWrap
-			]),
-			null
-		);
-		var certRow = formRow(
-			'ACME 证书',
-			E('div', {}, [ certSelect, certMetaBox ]),
-			'仅读取 /etc/ssl/acme 元数据，不返回私钥内容。'
-		);
-		var redirectRow = formRow(
-			'HTTP 跳转 HTTPS',
-			inlineCheck(redirectCheck, '自动将 HTTP 请求 302 重定向至 HTTPS'),
-			null
-		);
+		var mapHost = E('div');
 
 		var saveBtn = E('button', {
 			type: 'button',
-			'class': 'cbi-button cbi-button-save'
+			'class': 'cbi-button cbi-button-positive important'
 		}, '保存并应用 LuCI 入口');
 		var reloadBtn = E('button', {
 			type: 'button',
 			'class': 'cbi-button cbi-button-neutral'
 		}, '重新读取');
-
-		var currentCertPath = '';
-		var currentKeyPath = '';
 
 		function setBanner(kind, message) {
 			if (!message) {
@@ -192,121 +125,256 @@ return baseclass.extend({
 			dom.content(bannerBox, [ E('p', {}, message) ]);
 		}
 
-		function findSelectedCert() {
-			var v = certSelect.value;
-			if (!v) return null;
-			if (v.indexOf('idx:') === 0) {
-				var idx = Number(v.slice(4));
-				return certs[idx] || null;
+		function findCertByChoice(choice) {
+			if (!choice || choice.indexOf('idx:') !== 0) return null;
+			return certs[Number(choice.slice(4))] || null;
+		}
+
+		var map = new form.JSONMap(entryData);
+		var s = map.section(
+			form.NamedSection,
+			'entry',
+			'entry',
+			'LuCI 管理入口',
+			'管理 Nginx 的 _lan 监听配置，保存前自动执行 nginx -t 校验并在失败时回滚。'
+		);
+		s.addremove = false;
+		s.anonymous = false;
+
+		var o;
+
+		o = s.option(form.DummyValue, '_preview', '当前入口');
+		o.renderWidget = function() {
+			previewEl = E('output', {
+				style: 'display:inline-block;padding-top:6px;font-variant-numeric:tabular-nums;'
+			}, '');
+			updatePreview();
+			return previewEl;
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		o = s.option(form.Value, 'listen_ip', '监听 IP', '留空监听全部地址；修改后请确认仍可访问管理界面。');
+		o.placeholder = '留空监听全部地址，如 192.168.18.1';
+		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			var v = String(value || '').trim();
+			return isValidListenIP(v) || '监听 IP 格式无效：请留空或填写合法的 IPv4 / IPv6 地址。';
+		};
+
+		o = s.option(form.Flag, 'ipv6', '监听 IPv6', '留空监听 IP 时同时监听 [::]。');
+		o.depends('listen_ip', '');
+		o.retain = true;
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'http_enabled', '启用 HTTP');
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'http_port', 'HTTP 端口', '范围 1–65535，不可与 HTTPS 或反代站点端口冲突。');
+		o.depends('http_enabled', '1');
+		o.retain = true;
+		o.datatype = 'range(1,65535)';
+		o.placeholder = '80';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			var httpOn = this.section.formvalue(section_id, 'http_enabled');
+			if (httpOn !== '1') return true;
+			return !isNaN(parsePort(value)) || 'HTTP 端口无效：请输入 1–65535 之间的整数。';
+		};
+
+		o = s.option(form.Flag, 'https_enabled', '启用 HTTPS');
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'https_port', 'HTTPS 端口', '范围 1–65535，不可与 HTTP 或反代站点端口冲突。');
+		o.depends('https_enabled', '1');
+		o.retain = true;
+		o.datatype = 'range(1,65535)';
+		o.placeholder = '443';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			var httpsOn = this.section.formvalue(section_id, 'https_enabled');
+			if (httpsOn !== '1') return true;
+			var hp = parsePort(value);
+			if (isNaN(hp))
+				return 'HTTPS 端口无效：请输入 1–65535 之间的整数。';
+			var httpOn = this.section.formvalue(section_id, 'http_enabled');
+			var httpPort = parsePort(this.section.formvalue(section_id, 'http_port'));
+			if (httpOn === '1' && !isNaN(httpPort) && httpPort === hp)
+				return 'HTTP 与 HTTPS 端口不能相同。';
+			return true;
+		};
+
+		var certChoiceOpt = s.option(form.ListValue, 'cert_choice', 'ACME 证书', '仅读取 /etc/ssl/acme 元数据，不返回私钥内容。');
+		certChoiceOpt.depends('https_enabled', '1');
+		certChoiceOpt.retain = true;
+		certChoiceOpt.rmempty = false;
+		certChoiceOpt.validate = function(section_id, value) {
+			var httpsOn = this.section.formvalue(section_id, 'https_enabled');
+			if (httpsOn !== '1') return true;
+			var v = String(value || '').trim();
+			if (!v) return '启用 HTTPS 时必须选择一个有效的 ACME 证书。';
+			if (v === 'current' && currentCertPath && currentKeyPath) return true;
+			var cert = findCertByChoice(v);
+			return (cert && cert.cert_path && cert.key_path) || '所选 ACME 证书路径无效。';
+		};
+
+		o = s.option(form.DummyValue, '_cert_meta', '证书信息');
+		o.depends('https_enabled', '1');
+		o.renderWidget = function() {
+			certMetaEl = E('output', {
+				style: 'display:inline-block;padding-top:6px;color:var(--text-color-medium);font-size:13px;'
+			}, '');
+			updateCertMeta();
+			return certMetaEl;
+		};
+		o.write = function() {};
+		o.remove = function() {};
+
+		o = s.option(form.Flag, 'redirect_https', 'HTTP 跳转 HTTPS', '自动将 HTTP 请求 302 重定向至 HTTPS 端口。');
+		o.depends({ http_enabled: '1', https_enabled: '1' });
+		o.retain = true;
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'lan_only', '仅限局域网访问', '开启时包含 restrict_locally，推荐保持开启。');
+		o.rmempty = false;
+
+		function liveVal(name) {
+			if (map.root) {
+				var v = s.formvalue('entry', name);
+				if (v !== null && v !== undefined)
+					return String(v);
 			}
-			return null;
+			var d = entryData.entry[name];
+			return d == null ? '' : String(d);
 		}
 
 		function updateCertMeta() {
-			var sel = findSelectedCert();
+			if (!certMetaEl) return;
+			var choice = liveVal('cert_choice');
+			var sel = findCertByChoice(choice);
 			if (sel) {
-				certMetaBox.textContent = certMetaText(sel);
-			} else if (certSelect.value === 'current' && currentCertPath) {
-				certMetaBox.textContent = '当前路径: ' + currentCertPath;
+				certMetaEl.textContent = certMetaText(sel);
+			} else if (choice === 'current' && currentCertPath) {
+				certMetaEl.textContent = '当前路径: ' + currentCertPath;
 			} else {
-				certMetaBox.textContent = certs.length ? '' : '未在 /etc/ssl/acme 检测到可用 ACME 证书。';
+				certMetaEl.textContent = certs.length ? '请选择上方 ACME 证书。' : '未在 /etc/ssl/acme 检测到可用 ACME 证书。';
 			}
 		}
 
-		function rebuildCertSelect(certList, keepCertPath, keepKeyPath) {
+		function updatePreview() {
+			var ip = liveVal('listen_ip').trim();
+			var host = !ip ? '*' : (ip.indexOf(':') !== -1 ? ('[' + ip + ']') : ip);
+			var httpOn = liveVal('http_enabled') === '1';
+			var httpsOn = liveVal('https_enabled') === '1';
+			var httpPort = liveVal('http_port').trim() || '?';
+			var httpsPort = liveVal('https_port').trim() || '?';
+			var ipv6On = !ip && liveVal('ipv6') === '1';
+			var redirectOn = httpOn && httpsOn && liveVal('redirect_https') === '1';
+			var lanOnlyOn = liveVal('lan_only') === '1';
+			var scopeText = lanOnlyOn ? '仅限局域网' : '允许外部访问';
+			var suffix = ipv6On ? ' (IPv4 + IPv6)' : '';
+
+			if (previewEl) {
+				if (!httpOn && !httpsOn) {
+					previewEl.style.color = 'var(--error-color-high)';
+					previewEl.style.fontWeight = '600';
+					previewEl.textContent = '未启用任何协议（HTTP 与 HTTPS 至少需启用一项）';
+				} else {
+					previewEl.style.color = '';
+					previewEl.style.fontWeight = '';
+					var protoText;
+					if (redirectOn) {
+						protoText = 'http://' + host + ':' + httpPort + ' → https://' + host + ':' + httpsPort;
+					} else {
+						var parts = [];
+						if (httpOn) parts.push('http://' + host + ':' + httpPort);
+						if (httpsOn) parts.push('https://' + host + ':' + httpsPort);
+						protoText = parts.join(' · ');
+					}
+					previewEl.textContent = protoText + suffix + ' · ' + scopeText;
+				}
+			}
+
+			lanWarnBox.style.display = lanOnlyOn ? 'none' : '';
+		}
+
+		function populateCertChoices(certList, keepCertPath, keepKeyPath) {
 			certs = Array.isArray(certList) ? certList : [];
+			lastCertSig = certSig(certs);
 			currentCertPath = keepCertPath || '';
 			currentKeyPath = keepKeyPath || '';
 
-			while (certSelect.firstChild)
-				certSelect.removeChild(certSelect.firstChild);
-
-			certSelect.appendChild(E('option', { value: '' }, '-- 请选择 ACME 证书 --'));
+			certChoiceOpt.keylist = [];
+			certChoiceOpt.vallist = [];
+			certChoiceOpt.value('', '-- 请选择 ACME 证书 --');
 
 			var matched = '';
 			certs.forEach(function(c, idx) {
 				var optVal = 'idx:' + idx;
-				certSelect.appendChild(E('option', { value: optVal }, certLabel(c)));
+				certChoiceOpt.value(optVal, certLabel(c));
 				if (currentCertPath && c.cert_path === currentCertPath && (!currentKeyPath || c.key_path === currentKeyPath))
 					matched = optVal;
 			});
 
 			if (currentCertPath && !matched) {
-				certSelect.appendChild(E('option', { value: 'current' }, '当前配置 (' + currentCertPath + ')'));
+				certChoiceOpt.value('current', '当前配置 (' + currentCertPath + ')');
 				matched = 'current';
 			}
 
-			certSelect.value = matched;
+			entryData.entry.cert_choice = matched;
+		}
+
+		function applyEntryToData(entry) {
+			if (!entry || entry.ok === false) {
+				loadError = '读取 LuCI 入口配置失败：' + ((entry && entry.error) || '未知错误');
+				setBanner('danger', loadError);
+				return false;
+			}
+			loadError = '';
+			setBanner('', '');
+			var e = entryData.entry;
+			e.listen_ip = entry.listen_ip ? String(entry.listen_ip) : '';
+			e.ipv6 = entry.ipv6 ? '1' : '0';
+			e.http_enabled = entry.http_enabled !== false ? '1' : '0';
+			e.http_port = String(entry.http_port || 80);
+			e.https_enabled = entry.https_enabled ? '1' : '0';
+			e.https_port = String(entry.https_port || 443);
+			e.lan_only = entry.lan_only !== false ? '1' : '0';
+			populateCertChoices(certs, entry.cert_path || '', entry.key_path || '');
+			e.redirect_https = (entry.redirect_https && e.http_enabled === '1' && e.https_enabled === '1') ? '1' : '0';
+			return true;
+		}
+
+		function syncLiveUI() {
+			updatePreview();
 			updateCertMeta();
 		}
 
-		function updatePreview() {
-			var ip = listenIpInput.value.trim();
-			var host = !ip ? '*' : (ip.indexOf(':') !== -1 ? ('[' + ip + ']') : ip);
-			var httpOn = !!httpCheck.checked;
-			var httpsOn = !!httpsCheck.checked;
-			var httpPort = String(httpPortInput.value || '').trim() || '?';
-			var httpsPort = String(httpsPortInput.value || '').trim() || '?';
-			var suffix = (!ip && ipv6Check.checked) ? ' (IPv4 + IPv6)' : '';
-
-			if (!httpOn && !httpsOn) {
-				previewBox.setAttribute('style', 'color:#c00;font-weight:600;');
-				previewBox.textContent = '未启用任何协议（HTTP 与 HTTPS 至少需启用一项）';
-			} else {
-				previewBox.setAttribute('style', 'font-variant-numeric:tabular-nums;');
-				if (httpOn && httpsOn && redirectCheck.checked) {
-					previewBox.textContent = 'http://' + host + ':' + httpPort + ' → https://' + host + ':' + httpsPort + suffix;
-				} else {
-					var parts = [];
-					if (httpOn) parts.push('http://' + host + ':' + httpPort);
-					if (httpsOn) parts.push('https://' + host + ':' + httpsPort);
-					previewBox.textContent = parts.join(' · ') + suffix;
-				}
-			}
-
-			policyBox.textContent = lanOnlyCheck.checked
-				? '仅限局域网（restrict_locally）'
-				: '允许外部访问（已关闭 restrict_locally）';
-		}
-
-		function syncVisibility() {
-			var hasListenIp = listenIpInput.value.trim() !== '';
-			ipv6Row.style.display = hasListenIp ? 'none' : '';
-			httpPortWrap.style.display = httpCheck.checked ? 'inline-flex' : 'none';
-			httpPortInput.disabled = !httpCheck.checked;
-			httpsPortWrap.style.display = httpsCheck.checked ? 'inline-flex' : 'none';
-			httpsPortInput.disabled = !httpsCheck.checked;
-			certRow.style.display = httpsCheck.checked ? '' : 'none';
-			redirectRow.style.display = (httpCheck.checked && httpsCheck.checked) ? '' : 'none';
-			if (!(httpCheck.checked && httpsCheck.checked))
-				redirectCheck.checked = false;
-			lanWarnBox.style.display = lanOnlyCheck.checked ? 'none' : '';
-			updatePreview();
-		}
-
-		function applyEntry(entry) {
-			if (!entry || entry.ok === false) {
-				setBanner('danger', '读取 LuCI 入口配置失败：' + ((entry && entry.error) || '未知错误'));
-				return;
-			}
-			setBanner('', '');
-			listenIpInput.value = entry.listen_ip || '';
-			ipv6Check.checked = !!entry.ipv6;
-			httpCheck.checked = entry.http_enabled !== false;
-			httpPortInput.value = entry.http_port || 80;
-			httpsCheck.checked = !!entry.https_enabled;
-			httpsPortInput.value = entry.https_port || 443;
-			lanOnlyCheck.checked = entry.lan_only !== false;
-			rebuildCertSelect(certs, entry.cert_path || '', entry.key_path || '');
-			redirectCheck.checked = !!(entry.redirect_https && httpCheck.checked && httpsCheck.checked);
-			syncVisibility();
+		function renderMap() {
+			return map.render().then(function(mapNode) {
+				stripNestedMapStyle(mapNode);
+				dom.content(mapHost, [ mapNode ]);
+				syncLiveUI();
+				return node;
+			});
 		}
 
 		function refresh(newEntry, newCerts) {
 			if (Array.isArray(newCerts))
-				rebuildCertSelect(newCerts, currentCertPath, currentKeyPath);
+				populateCertChoices(newCerts, currentCertPath, currentKeyPath);
 			if (newEntry)
-				applyEntry(newEntry);
+				applyEntryToData(newEntry);
+			return renderMap();
+		}
+
+		function refreshCertsOnly(certList) {
+			if (!Array.isArray(certList)) return;
+			if (certSig(certList) === lastCertSig) return;
+			var selCert = findCertByChoice(liveVal('cert_choice'));
+			var keepCert = selCert ? selCert.cert_path : currentCertPath;
+			var keepKey = selCert ? selCert.key_path : currentKeyPath;
+			populateCertChoices(certList, keepCert, keepKey);
+			return renderMap();
 		}
 
 		function fetchAndReload() {
@@ -321,161 +389,130 @@ return baseclass.extend({
 				var entry = res[0];
 				var certRes = res[1];
 				var list = (certRes && Array.isArray(certRes.certs)) ? certRes.certs : [];
-				rebuildCertSelect(list, entry && entry.cert_path || currentCertPath, entry && entry.key_path || currentKeyPath);
-				applyEntry(entry);
-				onUpdated(entry, list);
+				populateCertChoices(list, (entry && entry.cert_path) || currentCertPath, (entry && entry.key_path) || currentKeyPath);
+				applyEntryToData(entry);
+				return renderMap().then(function() {
+					onUpdated(entry, list);
+				});
 			}).finally(function() {
 				busy = false;
 				saveBtn.disabled = false;
 				reloadBtn.disabled = false;
 			});
-		}
-
-		function refreshCertsOnly(certList) {
-			if (!Array.isArray(certList)) return;
-			var selCert = findSelectedCert();
-			var keepCert = selCert ? selCert.cert_path : currentCertPath;
-			var keepKey = selCert ? selCert.key_path : currentKeyPath;
-			rebuildCertSelect(certList, keepCert, keepKey);
 		}
 
 		function submit() {
 			if (busy) return;
-			var listenIP = listenIpInput.value.trim();
-			var httpEnabled = !!httpCheck.checked;
-			var httpsEnabled = !!httpsCheck.checked;
-			var httpPort = parsePort(httpPortInput.value);
-			var httpsPort = parsePort(httpsPortInput.value);
-
-			if (!isValidListenIP(listenIP)) {
-				setBanner('danger', '监听 IP 格式无效：请留空或填写合法的 IPv4 / IPv6 地址。');
-				return;
-			}
-			if (!httpEnabled && !httpsEnabled) {
-				setBanner('danger', 'HTTP 与 HTTPS 至少需启用一项。');
-				return;
-			}
-			if (httpEnabled && isNaN(httpPort)) {
-				setBanner('danger', 'HTTP 端口无效：请输入 1–65535 之间的整数。');
-				return;
-			}
-			if (httpsEnabled && isNaN(httpsPort)) {
-				setBanner('danger', 'HTTPS 端口无效：请输入 1–65535 之间的整数。');
-				return;
-			}
-			if (httpEnabled && httpsEnabled && httpPort === httpsPort) {
-				setBanner('danger', 'HTTP 与 HTTPS 端口不能相同。');
-				return;
-			}
-
-			var certPath = '';
-			var keyPath = '';
-			if (httpsEnabled) {
-				var sel = findSelectedCert();
-				if (sel) {
-					certPath = sel.cert_path || '';
-					keyPath = sel.key_path || '';
-				} else if (certSelect.value === 'current') {
-					certPath = currentCertPath;
-					keyPath = currentKeyPath;
-				}
-				if (!certPath || !keyPath) {
-					setBanner('danger', '启用 HTTPS 时必须选择一个有效的 ACME 证书。');
-					return;
-				}
-			}
-
-			var payload = {
-				listen_ip: listenIP,
-				ipv6: !listenIP && !!ipv6Check.checked,
-				http_enabled: httpEnabled,
-				http_port: httpEnabled ? httpPort : (isNaN(httpPort) ? 80 : httpPort),
-				https_enabled: httpsEnabled,
-				https_port: httpsEnabled ? httpsPort : (isNaN(httpsPort) ? 443 : httpsPort),
-				cert_path: certPath,
-				key_path: keyPath,
-				redirect_https: !!(redirectCheck.checked && httpEnabled && httpsEnabled),
-				lan_only: !!lanOnlyCheck.checked
-			};
-
-			busy = true;
-			saveBtn.disabled = true;
-			reloadBtn.disabled = true;
-			saveBtn.textContent = '应用中…';
 			setBanner('', '');
+			return map.save(null, true).then(function() {
+				var d = entryData.entry;
+				var listenIP = String(d.listen_ip || '').trim();
+				var httpEnabled = d.http_enabled === '1';
+				var httpsEnabled = d.https_enabled === '1';
+				var httpPort = parsePort(d.http_port);
+				var httpsPort = parsePort(d.https_port);
 
-			callLuciEntrySet(payload).then(function(res) {
-				if (!res || !res.ok) {
-					var msg = (res && res.error) || '应用失败，已回滚 /etc/config/nginx。';
-					setBanner('danger', 'LuCI 入口保存失败：' + msg);
-					ui.addNotification(null, E('p', 'LuCI 入口保存失败：' + msg), 'danger');
+				if (!isValidListenIP(listenIP)) {
+					setBanner('danger', '监听 IP 格式无效：请留空或填写合法的 IPv4 / IPv6 地址。');
 					return;
 				}
-				currentCertPath = certPath;
-				currentKeyPath = keyPath;
-				ui.addNotification(null, E('p', 'LuCI 入口已保存并生效。如修改了端口或协议，请使用新地址重新访问。'), 'info');
-				onUpdated(res, certs);
+				if (!httpEnabled && !httpsEnabled) {
+					setBanner('danger', 'HTTP 与 HTTPS 至少需启用一项。');
+					return;
+				}
+				if (httpEnabled && isNaN(httpPort)) {
+					setBanner('danger', 'HTTP 端口无效：请输入 1–65535 之间的整数。');
+					return;
+				}
+				if (httpsEnabled && isNaN(httpsPort)) {
+					setBanner('danger', 'HTTPS 端口无效：请输入 1–65535 之间的整数。');
+					return;
+				}
+				if (httpEnabled && httpsEnabled && httpPort === httpsPort) {
+					setBanner('danger', 'HTTP 与 HTTPS 端口不能相同。');
+					return;
+				}
+
+				var certPath = '';
+				var keyPath = '';
+				if (httpsEnabled) {
+					var choice = String(d.cert_choice || '');
+					var sel = findCertByChoice(choice);
+					if (sel) {
+						certPath = sel.cert_path || '';
+						keyPath = sel.key_path || '';
+					} else if (choice === 'current') {
+						certPath = currentCertPath;
+						keyPath = currentKeyPath;
+					}
+					if (!certPath || !keyPath) {
+						setBanner('danger', '启用 HTTPS 时必须选择一个有效的 ACME 证书。');
+						return;
+					}
+				}
+
+				var payload = {
+					listen_ip: listenIP,
+					ipv6: !listenIP && d.ipv6 === '1',
+					http_enabled: httpEnabled,
+					http_port: httpEnabled ? httpPort : (isNaN(httpPort) ? 80 : httpPort),
+					https_enabled: httpsEnabled,
+					https_port: httpsEnabled ? httpsPort : (isNaN(httpsPort) ? 443 : httpsPort),
+					cert_path: certPath,
+					key_path: keyPath,
+					redirect_https: !!(d.redirect_https === '1' && httpEnabled && httpsEnabled),
+					lan_only: d.lan_only === '1'
+				};
+
+				busy = true;
+				saveBtn.disabled = true;
+				reloadBtn.disabled = true;
+				saveBtn.textContent = '应用中…';
+
+				return callLuciEntrySet(payload).then(function(res) {
+					if (!res || !res.ok) {
+						var msg = (res && res.error) || '应用失败，已回滚 /etc/config/nginx。';
+						setBanner('danger', 'LuCI 入口保存失败：' + msg);
+						ui.addNotification(null, E('p', 'LuCI 入口保存失败：' + msg), 'danger');
+						return;
+					}
+					currentCertPath = certPath;
+					currentKeyPath = keyPath;
+					ui.addNotification(null, E('p', 'LuCI 入口已保存并生效。如修改了端口或协议，请使用新地址重新访问。'), 'info');
+					onUpdated(res, certs);
+					syncLiveUI();
+				}).catch(function(err) {
+					var msg = String(err);
+					setBanner('danger', 'LuCI 入口保存异常：' + msg);
+					ui.addNotification(null, E('p', 'LuCI 入口保存异常：' + msg), 'danger');
+				}).finally(function() {
+					busy = false;
+					saveBtn.disabled = false;
+					reloadBtn.disabled = false;
+					saveBtn.textContent = '保存并应用 LuCI 入口';
+				});
 			}).catch(function(err) {
-				var msg = String(err);
-				setBanner('danger', 'LuCI 入口保存异常：' + msg);
-				ui.addNotification(null, E('p', 'LuCI 入口保存异常：' + msg), 'danger');
-			}).finally(function() {
-				busy = false;
-				saveBtn.disabled = false;
-				reloadBtn.disabled = false;
-				saveBtn.textContent = '保存并应用 LuCI 入口';
+				setBanner('danger', (err && err.message) ? err.message : String(err));
 			});
 		}
 
-		listenIpInput.addEventListener('input', syncVisibility);
-		ipv6Check.addEventListener('change', updatePreview);
-		httpCheck.addEventListener('change', syncVisibility);
-		httpPortInput.addEventListener('input', updatePreview);
-		httpsCheck.addEventListener('change', syncVisibility);
-		httpsPortInput.addEventListener('input', updatePreview);
-		redirectCheck.addEventListener('change', updatePreview);
-		lanOnlyCheck.addEventListener('change', syncVisibility);
-		certSelect.addEventListener('change', updateCertMeta);
+		mapHost.addEventListener('input', syncLiveUI);
+		mapHost.addEventListener('change', syncLiveUI);
 		saveBtn.addEventListener('click', submit);
 		reloadBtn.addEventListener('click', fetchAndReload);
 
-		rebuildCertSelect(opts.initialCerts || [], opts.initialEntry && opts.initialEntry.cert_path || '', opts.initialEntry && opts.initialEntry.key_path || '');
-		applyEntry(opts.initialEntry || {});
-
-		var headerSection = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
-			E('h3', { style: 'margin-top:0;' }, 'LuCI 管理入口'),
-			E('div', { 'class': 'cbi-section-descr' }, '管理 Nginx 的 _lan 监听配置，保存前自动执行 nginx -t 校验并在失败时回滚。'),
-			bannerBox,
-			lanWarnBox,
-			E('table', { 'class': 'table', style: 'margin-bottom:0;' }, [
-				previewRow('生效入口预览', previewBox),
-				previewRow('访问策略', policyBox)
-			])
-		]);
-
-		var listenSection = E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, '监听与访问控制'),
-			E('div', { 'class': 'cbi-section-node' }, [
-				formRow('监听 IP', listenIpInput, '留空监听全部地址；修改后请确认仍可访问管理界面。'),
-				ipv6Row,
-				formRow('仅限局域网访问', inlineCheck(lanOnlyCheck, '启用 restrict_locally，仅允许局域网访问（推荐）'), null)
-			])
-		]);
-
-		var protoSection = E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, '协议与端口'),
-			E('div', { 'class': 'cbi-section-node' }, [
-				httpRow,
-				httpsRow,
-				certRow,
-				redirectRow
-			])
-		]);
+		populateCertChoices(
+			opts.initialCerts || [],
+			(opts.initialEntry && opts.initialEntry.cert_path) || '',
+			(opts.initialEntry && opts.initialEntry.key_path) || ''
+		);
+		applyEntryToData(opts.initialEntry || {});
 
 		var actionBar = E('div', {
-			style: 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid rgba(128,128,128,0.22);'
+			'class': 'guardlab-luci-actions',
+			style: 'background:var(--background-color-low);border-top:1px solid var(--border-color-medium);border-radius:0 0 3px 3px;padding:12px 16px;margin-top:12px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;'
 		}, [
-			E('span', { 'class': 'cbi-value-description', style: 'margin:0;' }, '独立提交至 /etc/config/nginx，避免与防火墙或反代站点混提。'),
+			E('span', { style: 'color:var(--text-color-medium);font-size:13px;' }, '独立保存至 /etc/config/nginx，不与防火墙或反代站点混提。'),
 			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [
 				reloadBtn,
 				saveBtn
@@ -483,14 +520,15 @@ return baseclass.extend({
 		]);
 
 		var node = E('div', { 'class': 'guardlab-luci-entry' }, [
-			headerSection,
-			listenSection,
-			protoSection,
+			bannerBox,
+			lanWarnBox,
+			mapHost,
 			actionBar
 		]);
 
 		return {
 			node: node,
+			render: renderMap,
 			refresh: refresh,
 			refreshCerts: refreshCertsOnly
 		};

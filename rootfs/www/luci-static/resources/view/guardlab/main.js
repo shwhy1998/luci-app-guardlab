@@ -748,6 +748,7 @@ return view.extend({
 		];
 		if (dynPanel.linkageMap)
 			renderPromises.push(dynPanel.linkageMap.render());
+		renderPromises.push(luciPanel.render());
 
 		return Promise.all(renderPromises).then(function(rendered) {
 			var overviewPane = E('div', {
