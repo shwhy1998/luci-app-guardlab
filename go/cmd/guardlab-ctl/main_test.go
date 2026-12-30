@@ -310,7 +310,7 @@ func TestCLIVersion(t *testing.T) {
 		t.Fatalf("version exit=%d, out=%s", code, out)
 	}
 	res := decodeJSONMap(t, out)
-	if res["ok"] != true || res["version"] != "2.0.1" {
+	if res["ok"] != true || res["version"] != "2.0.2" {
 		t.Fatalf("unexpected version response: %+v", res)
 	}
 }
@@ -336,7 +336,7 @@ func TestCLIStatus(t *testing.T) {
 		t.Fatalf("status exit=%d, out=%s", code, out)
 	}
 	res := decodeJSONMap(t, out)
-	if res["ok"] != true || res["version"] != "2.0.1" {
+	if res["ok"] != true || res["version"] != "2.0.2" {
 		t.Fatalf("unexpected status header: %+v", res)
 	}
 	if collected, _ := res["collected_at"].(string); collected == "" {
