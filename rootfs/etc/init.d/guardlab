@@ -5,114 +5,74 @@ STOP=10
 USE_PROCD=1
 
 CTL_BIN="/usr/bin/guardlab-ctl"
-CRON_FILE="/etc/crontabs/root"
-CRON_TAG="# guardlab-auto-update"
-FEED_DIR="/etc/guardlab/feeds"
-RUN_DIR="/var/run/guardlab"
 
-extra_command "refresh_watch" "Reload watch config and dynamic WAN IPs"
-
-sync_cron() {
-	local enabled="$1" auto_update hour tmp
-	auto_update="$(uci -q get guardlab.main.auto_update || echo 1)"
-	hour="$(uci -q get guardlab.main.update_hour || echo 4)"
-	case "$hour" in
-		''|*[!0-9]*) hour=4 ;;
-	esac
-	[ "$hour" -gt 23 ] && hour=4
-
-	mkdir -p /etc/crontabs
-	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
-
-	tmp="/tmp/guardlab.cron.$$"
-	grep -vF "$CRON_TAG" "$CRON_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
-	if [ "$enabled" = "1" ] && [ "$auto_update" = "1" ]; then
-		printf '15 %s * * * %s sync >/dev/null 2>&1 && %s apply >/dev/null 2>&1 %s\n' \
-			"$hour" "$CTL_BIN" "$CTL_BIN" "$CRON_TAG" >> "$tmp"
-	fi
-	if ! cmp -s "$tmp" "$CRON_FILE" 2>/dev/null; then
-		mv -f "$tmp" "$CRON_FILE"
-		/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
-	else
-		rm -f "$tmp"
-	fi
-}
+extra_command "refresh_watch" "Refresh watch snapshot and dynamic WAN IPs"
 
 log_err() {
 	echo "$1" >&2
 	logger -t guardlab -p user.err "$1" 2>/dev/null || true
 }
 
-phase_a_firewall() {
-	local enabled out
-	enabled="$(uci -q get guardlab.main.enabled || echo 0)"
-	sync_cron "$enabled"
-	mkdir -p "$FEED_DIR" "$RUN_DIR"
-	if [ "$enabled" = "1" ]; then
-		# If feed cache is empty on first start, attempt a quick initial sync (non-fatal)
-		if [ -z "$(ls -A "$FEED_DIR" 2>/dev/null)" ]; then
-			"$CTL_BIN" sync >/dev/null 2>&1 || true
-		fi
-		if ! out="$("$CTL_BIN" apply 2>&1)"; then
-			log_err "firewall apply failed: $out"
-		fi
-	else
-		if ! out="$("$CTL_BIN" stop 2>&1)"; then
-			log_err "firewall stop failed: $out"
-		fi
-	fi
+resolve_tz() {
+	local tz
+	tz="$(uci -q get system.@system[0].zonename 2>/dev/null)"
+	[ -n "$tz" ] || tz="UTC"
+	printf '%s\n' "$tz"
 }
 
-phase_b_nginx_linkage() {
-	local linkage_enabled out
-	mkdir -p "$RUN_DIR"
-	if ! out="$("$CTL_BIN" nginx-apply --boot-safe 2>&1)"; then
-		log_err "nginx-apply failed: $out"
-	fi
-	linkage_enabled="$(uci -q get guardlab.linkage.enabled || echo 1)"
-	if [ "$linkage_enabled" = "1" ]; then
+sync_watch_instance() {
+	local mode
+	mode="$(uci -q get guardlab.linkage.mode 2>/dev/null)"
+	[ -n "$mode" ] || mode="off"
+	if [ "$mode" != "off" ] && [ -x "$CTL_BIN" ]; then
 		procd_open_instance watch
 		procd_set_param command "$CTL_BIN" watch
+		procd_set_param env TZ="$(resolve_tz)"
 		procd_set_param respawn
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
 }
 
-refresh_watch() {
+start_service() {
 	local out
 	if [ -x "$CTL_BIN" ]; then
-		out="$("$CTL_BIN" watch-reload 2>/dev/null)" || true
-		case "$out" in
-			*'"notified":true'*) return 0 ;;
-		esac
+		if [ "${GL_NO_BOOT:-0}" = "1" ]; then
+			if ! out="$("$CTL_BIN" reconcile 2>&1)"; then
+				log_err "reconcile failed: $out"
+			fi
+		else
+			if ! out="$("$CTL_BIN" reconcile --boot 2>&1)"; then
+				log_err "reconcile --boot failed: $out"
+			fi
+		fi
 	fi
-	procd_send_signal guardlab watch HUP >/dev/null 2>&1 || true
+	sync_watch_instance
 }
 
-start_service() {
-	phase_a_firewall
-	phase_b_nginx_linkage
+reload_service() {
+	GL_NO_BOOT=1
+	export GL_NO_BOOT
+	rc_procd start_service "$@"
+	unset GL_NO_BOOT
 }
 
 stop_service() {
 	local out
 	if [ -x "$CTL_BIN" ]; then
 		if ! out="$("$CTL_BIN" stop 2>&1)"; then
-			log_err "firewall stop failed: $out"
+			log_err "stop failed: $out"
 		fi
 	fi
 }
 
-reload_service() {
-	local was_running=0
-	if [ "$(uci -q get guardlab.linkage.enabled || echo 1)" = "1" ] && \
-	   [ -S "$RUN_DIR/watch.sock" ]; then
-		was_running=1
-	fi
-	rc_procd start_service "$@"
-	if [ "$was_running" = "1" ]; then
-		refresh_watch
+refresh_watch() {
+	local out
+	if [ -x "$CTL_BIN" ]; then
+		if ! out="$("$CTL_BIN" reconcile --module watch 2>&1)"; then
+			log_err "refresh_watch failed: $out"
+			return 1
+		fi
 	fi
 }
 

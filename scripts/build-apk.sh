@@ -14,6 +14,14 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
 STAGE_DIR="$BUILD_DIR/apk-stage"
 OUT_APK="$BUILD_DIR/${PKG_NAME}_${PKG_VERSION}-r${PKG_RELEASE}_${PKG_ARCH}.apk"
+TMP_CHECK_DIR=""
+
+cleanup() {
+    if [ -n "$TMP_CHECK_DIR" ] && [ -d "$TMP_CHECK_DIR" ]; then
+        rm -rf "$TMP_CHECK_DIR"
+    fi
+}
+trap cleanup EXIT
 
 echo "[1/4] Preparing clean staging tree..."
 rm -rf "$STAGE_DIR"
@@ -36,19 +44,31 @@ chmod 644 \
     "$STAGE_DIR/etc/config/guardlab" \
     "$STAGE_DIR/lib/upgrade/keep.d/luci-app-guardlab" \
     "$STAGE_DIR/usr/share/rpcd/ucode/luci.guardlab" \
+    "$STAGE_DIR/usr/share/ucode/luci/controller/guardlab.uc" \
     "$STAGE_DIR/usr/share/luci/menu.d/luci-app-guardlab.json" \
-    "$STAGE_DIR/usr/share/rpcd/acl.d/luci-app-guardlab.json" \
-    "$STAGE_DIR/www/luci-static/resources/view/guardlab/main.js" \
-    "$STAGE_DIR/www/luci-static/resources/guardlab"/*.js
+    "$STAGE_DIR/usr/share/rpcd/acl.d/luci-app-guardlab.json"
+find "$STAGE_DIR/www/luci-static/resources" -type f -name '*.js' -exec chmod 644 {} +
 
 echo "[3/4] Running syntax checks..."
 sh -n "$STAGE_DIR/etc/init.d/guardlab"
 sh -n "$STAGE_DIR/etc/hotplug.d/iface/96-guardlab"
 sh -n "$STAGE_DIR/etc/uci-defaults/99-guardlab-init"
+TMP_CHECK_DIR="$(mktemp -d)"
 if command -v node >/dev/null 2>&1; then
-    for js_file in "$STAGE_DIR/www/luci-static/resources/view/guardlab/main.js" "$STAGE_DIR/www/luci-static/resources/guardlab"/*.js; do
+    find "$STAGE_DIR/www/luci-static/resources" -type f -name '*.js' > "$TMP_CHECK_DIR/js.list.raw"
+    LC_ALL=C sort "$TMP_CHECK_DIR/js.list.raw" > "$TMP_CHECK_DIR/js.list"
+    while IFS= read -r js_file; do
+        [ -n "$js_file" ] || continue
         node --check "$js_file"
-    done
+    done < "$TMP_CHECK_DIR/js.list"
+fi
+if command -v python3 >/dev/null 2>&1; then
+    python3 -m json.tool "$STAGE_DIR/usr/share/luci/menu.d/luci-app-guardlab.json" >/dev/null
+    python3 -m json.tool "$STAGE_DIR/usr/share/rpcd/acl.d/luci-app-guardlab.json" >/dev/null
+fi
+if command -v ucode >/dev/null 2>&1; then
+    ucode -c -o "$TMP_CHECK_DIR/luci.guardlab.uc" "$STAGE_DIR/usr/share/rpcd/ucode/luci.guardlab"
+    ucode -c -o "$TMP_CHECK_DIR/guardlab.uc" "$STAGE_DIR/usr/share/ucode/luci/controller/guardlab.uc"
 fi
 
 echo "[4/4] Packaging APK..."

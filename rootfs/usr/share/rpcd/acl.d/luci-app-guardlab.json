@@ -5,12 +5,12 @@
 			"ubus": {
 				"luci.guardlab": [
 					"status",
-					"detect_wan",
-					"dynamic_list",
-					"logs",
-					"nginx_status",
-					"luci_entry_get",
-					"list_certs"
+					"feeds",
+					"sites",
+					"certs",
+					"entry_get",
+					"bans",
+					"events"
 				]
 			},
 			"uci": [ "guardlab" ]
@@ -18,13 +18,14 @@
 		"write": {
 			"ubus": {
 				"luci.guardlab": [
-					"sync_and_apply",
-					"service_action",
-					"unban",
+					"reload",
+					"sync",
+					"entry_apply",
+					"entry_confirm",
+					"entry_rollback",
 					"ban",
-					"ban_permanent",
-					"nginx_apply",
-					"luci_entry_set"
+					"unban",
+					"ban_permanent"
 				]
 			},
 			"uci": [ "guardlab" ]

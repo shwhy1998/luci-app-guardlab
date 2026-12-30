@@ -2,33 +2,13 @@
 
 mkdir -p /etc/guardlab/feeds /var/run/guardlab
 
+if uci -q get guardlab.linkage.enabled >/dev/null 2>&1; then
+	logger -t guardlab -p user.warn "legacy guardlab.linkage.enabled detected; V2 will not migrate or overwrite"
+	exit 0
+fi
+
 if uci -q get guardlab.main >/dev/null 2>&1; then
-	if ! uci -q get guardlab.main.auto_exempt_nginx >/dev/null 2>&1; then
-		uci -q set guardlab.main.auto_exempt_nginx='1'
-	fi
+	[ -x /etc/init.d/guardlab ] && /etc/init.d/guardlab enable >/dev/null 2>&1 || true
 fi
-
-if ! uci -q get guardlab.linkage >/dev/null 2>&1; then
-	uci -q set guardlab.linkage='linkage'
-	uci -q set guardlab.linkage.enabled='1'
-	uci -q set guardlab.linkage.probe_enabled='1'
-	uci -q set guardlab.linkage.probe_threshold='2'
-	uci -q set guardlab.linkage.probe_window='60'
-	uci -q set guardlab.linkage.probe_ban_timeout='3600'
-	uci -q set guardlab.linkage.burst_enabled='1'
-	uci -q add_list guardlab.linkage.burst_statuses='401'
-	uci -q add_list guardlab.linkage.burst_statuses='403'
-	uci -q add_list guardlab.linkage.burst_statuses='429'
-	uci -q add_list guardlab.linkage.burst_statuses='444'
-	uci -q set guardlab.linkage.burst_threshold='20'
-	uci -q set guardlab.linkage.burst_window='60'
-	uci -q set guardlab.linkage.burst_ban_timeout='3600'
-fi
-
-if [ -n "$(uci -q changes guardlab 2>/dev/null)" ]; then
-	uci -q commit guardlab || true
-fi
-
-[ -x /etc/init.d/guardlab ] && /etc/init.d/guardlab enable >/dev/null 2>&1 || true
 
 exit 0

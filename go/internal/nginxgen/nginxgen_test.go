@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,18 +21,23 @@ func validBaseConfig() config.Config {
 func validBaseSite(id string) config.SiteConfig {
 	s := config.DefaultSite(id)
 	s.Enabled = true
-	s.Domains = []string{"nas.example.com"}
+	s.Domains = []string{"nas.example.test"}
 	s.ListenPort = 8443
 	s.TLS = true
-	s.CertPath = "/etc/ssl/acme/example.com.fullchain.crt"
-	s.KeyPath = "/etc/ssl/acme/example.com.key"
-	s.Upstream = "http://192.168.18.3:5666"
+	s.CertPath = "/etc/ssl/acme/example.test.fullchain.crt"
+	s.KeyPath = "/etc/ssl/acme/example.test.key"
+	s.Upstream = "http://198.51.100.3:5666"
+	s.AccessScope = "public"
+	s.SNIFallback = true
+	s.ProbeBlock = true
+	s.LimitMode = "relaxed"
+	s.LinkageMode = "inherit"
 	return s
 }
 
 func validBaseLuci() config.LuciEntryConfig {
 	return config.LuciEntryConfig{
-		ListenIP:    "192.168.18.1",
+		ListenIP:    "192.0.2.1",
 		HTTPEnabled: true,
 		HTTPPort:    80,
 		LanOnly:     true,
@@ -40,143 +46,228 @@ func validBaseLuci() config.LuciEntryConfig {
 
 func noopValidateCert(string, string) error { return nil }
 
-func TestValidateRejectsDirectiveInjection(t *testing.T) {
+func assertValidationCode(t *testing.T, err error, wantCode string) *ValidationError {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected ValidationError(%s), got nil", wantCode)
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected *ValidationError(%s), got %T: %v", wantCode, err, err)
+	}
+	if ve.Code != wantCode {
+		t.Fatalf("expected ValidationError code %q, got %q (err=%v)", wantCode, ve.Code, err)
+	}
+	return ve
+}
+
+func extractServerBlocks(conf string) []string {
+	var blocks []string
+	search := conf
+	for {
+		idx := strings.Index(search, "\nserver {")
+		if idx < 0 {
+			break
+		}
+		start := idx + 1
+		rest := search[start:]
+		end := strings.Index(rest, "\n}\n")
+		if end < 0 {
+			blocks = append(blocks, rest)
+			break
+		}
+		blocks = append(blocks, rest[:end+2])
+		search = rest[end+2:]
+	}
+	return blocks
+}
+
+func extractHTTPScope(conf string) string {
+	idx := strings.Index(conf, "\nserver {")
+	if idx < 0 {
+		return conf
+	}
+	return conf[:idx]
+}
+
+func TestValidateRejectsDirectiveInjectionAndReportsCodes(t *testing.T) {
 	cases := []struct {
-		name   string
-		mutate func(*config.Config, *config.SiteConfig, *string)
+		name      string
+		wantCode  string
+		wantField string
+		mutate    func(*config.Config, *config.SiteConfig, *string)
 	}{
-		{"domain_semicolon_include", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"a.com; include /etc/shadow"}
+		{"site_id_hyphen", CodeInvalidSiteID, "id", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.ID = "bad-id"
 		}},
-		{"domain_newline", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"a.com\nb.com"}
+		{"linkage_mode_legacy_empty", CodeInvalidLinkageMode, "linkage.mode", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+			c.Linkage.Mode = ""
 		}},
-		{"domain_open_brace", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"a.com{"}
+		{"site_linkage_mode_invalid", CodeInvalidLinkageMode, "linkage_mode", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.LinkageMode = "active"
 		}},
-		{"domain_close_brace", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"a.com}"}
+		{"domain_semicolon_include", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"a.example.test; include /etc/shadow"}
 		}},
-		{"domain_quote", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{`a.com"b`}
+		{"domain_newline", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"a.example.test\nb.example.test"}
 		}},
-		{"domain_space", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"a.com b.com"}
+		{"domain_open_brace", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"a.example.test{"}
 		}},
-		{"domain_wildcard_tld", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Domains = []string{"*.com"}
+		{"domain_close_brace", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"a.example.test}"}
 		}},
-		{"domain_underscore_lan", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"domain_quote", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{`a.example.test"b`}
+		}},
+		{"domain_space", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"a.example.test b.example.test"}
+		}},
+		{"domain_wildcard_tld", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"*.test"}
+		}},
+		{"domain_underscore_lan", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.Domains = []string{"_lan"}
 		}},
-		{"domain_single_label", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"domain_single_label", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.Domains = []string{"localhost"}
 		}},
-		{"upstream_quote", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = `http://192.168.18.3:5666"`
+		{"domain_empty", CodeInvalidDomain, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = nil
 		}},
-		{"upstream_space", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://192.168.18.3:5666 evil"
+		{"domain_duplicate_in_site", CodeDomainConflict, "domains", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Domains = []string{"Dup.Example.test", "dup.example.test"}
 		}},
-		{"upstream_semicolon", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://192.168.18.3:5666;"
+		{"upstream_quote", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = `http://198.51.100.3:5666"`
 		}},
-		{"upstream_non_http_scheme", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "ftp://192.168.18.3:21"
+		{"upstream_space", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://198.51.100.3:5666 evil"
 		}},
-		{"upstream_query", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://192.168.18.3:5666/api?x=1"
+		{"upstream_semicolon", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://198.51.100.3:5666;"
 		}},
-		{"upstream_newline", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://192.168.18.3:5666\n"
+		{"upstream_non_http_scheme", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "ftp://198.51.100.3:21"
 		}},
-		{"upstream_bad_port", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://192.168.18.3:99999"
+		{"upstream_query", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://198.51.100.3:5666/api?x=1"
 		}},
-		{"upstream_userinfo", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.Upstream = "http://admin:pass@192.168.18.3:5666"
+		{"upstream_newline", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://198.51.100.3:5666\n"
 		}},
-		{"extra_probe_missing_slash", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+		{"upstream_bad_port", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://198.51.100.3:99999"
+		}},
+		{"upstream_userinfo", CodeInvalidUpstream, "upstream", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.Upstream = "http://admin:pass@198.51.100.3:5666"
+		}},
+		{"extra_probe_missing_slash", CodeInvalidPath, "extra_probe_paths", func(c *config.Config, _ *config.SiteConfig, _ *string) {
 			c.Linkage.ExtraProbePaths = []string{"secret"}
 		}},
-		{"extra_probe_regex_dot_star", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+		{"extra_probe_regex_dot_star", CodeInvalidPath, "extra_probe_paths", func(c *config.Config, _ *config.SiteConfig, _ *string) {
 			c.Linkage.ExtraProbePaths = []string{"/admin.*"}
 		}},
-		{"extra_probe_semicolon", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+		{"extra_probe_semicolon", CodeInvalidPath, "extra_probe_paths", func(c *config.Config, _ *config.SiteConfig, _ *string) {
 			c.Linkage.ExtraProbePaths = []string{"/secret;"}
 		}},
-		{"extra_probe_root_only", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+		{"extra_probe_root_only", CodeInvalidPath, "extra_probe_paths", func(c *config.Config, _ *config.SiteConfig, _ *string) {
 			c.Linkage.ExtraProbePaths = []string{"/"}
 		}},
-		{"extra_probe_traversal", func(c *config.Config, _ *config.SiteConfig, _ *string) {
+		{"extra_probe_traversal", CodeInvalidPath, "extra_probe_paths", func(c *config.Config, _ *config.SiteConfig, _ *string) {
 			c.Linkage.ExtraProbePaths = []string{"/a/../b"}
 		}},
-		{"max_body_size_semicolon", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"max_body_size_semicolon", CodeInvalidBodySize, "max_body_size", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.MaxBodySize = "10mb;"
 		}},
-		{"max_body_size_mb", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"max_body_size_mb", CodeInvalidBodySize, "max_body_size", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.MaxBodySize = "10mb"
 		}},
-		{"max_body_size_negative", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"max_body_size_negative", CodeInvalidBodySize, "max_body_size", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.MaxBodySize = "-1m"
 		}},
-		{"max_body_size_space", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"max_body_size_space", CodeInvalidBodySize, "max_body_size", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.MaxBodySize = "10 m"
 		}},
-		{"cert_path_newline", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"cert_path_newline", CodeInvalidPath, "cert_path", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.CertPath = "/etc/ssl/acme/a.crt\n"
 		}},
-		{"cert_path_relative", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"cert_path_relative", CodeInvalidPath, "cert_path", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.CertPath = "acme/a.crt"
 		}},
-		{"cert_path_traversal", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"cert_path_traversal", CodeInvalidPath, "cert_path", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.CertPath = "/etc/ssl/acme/../shadow"
 		}},
-		{"key_path_semicolon", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"key_path_semicolon", CodeInvalidPath, "key_path", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.KeyPath = "/etc/ssl/acme/a.key;"
 		}},
-		{"cidr_injection", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.AllowCIDRs = []string{"1.2.3.4; deny all;"}
+		{"cidr_injection", CodeInvalidCIDR, "allow_cidrs", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.AllowCIDRs = []string{"203.0.113.4; deny all;"}
 		}},
-		{"cidr_newline", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.DenyCIDRs = []string{"1.2.3.4\n"}
+		{"cidr_newline", CodeInvalidCIDR, "deny_cidrs", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.DenyCIDRs = []string{"203.0.113.4\n"}
 		}},
-		{"cidr_invalid_prefix", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.DenyCIDRs = []string{"1.2.3.4/99"}
+		{"cidr_invalid_prefix", CodeInvalidCIDR, "deny_cidrs", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.DenyCIDRs = []string{"203.0.113.4/99"}
 		}},
-		{"cidr_zone_id", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.AllowCIDRs = []string{"fe80::1%eth0"}
+		{"cidr_zone_id", CodeInvalidCIDR, "allow_cidrs", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.AllowCIDRs = []string{"2001:db8::1%eth0"}
 		}},
-		{"limit_mode_invalid", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"listen_ip_invalid", CodeInvalidListenIP, "listen_ip", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.ListenIP = "not-an-ip"
+		}},
+		{"listen_ip_zone", CodeInvalidListenIP, "listen_ip", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.ListenIP = "2001:db8::1%eth0"
+		}},
+		{"listen_port_zero", CodeInvalidPort, "listen_port", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.ListenPort = 0
+		}},
+		{"limit_mode_invalid", CodeInvalidLimit, "limit_mode", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.LimitMode = "turbo"
 		}},
-		{"limit_mode_empty", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"limit_mode_empty", CodeInvalidLimit, "limit_mode", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.LimitMode = ""
 		}},
-		{"access_scope_invalid", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.AccessScope = "open"
-		}},
-		{"access_scope_empty", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.AccessScope = ""
-		}},
-		{"x_frame_options_invalid", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.XFrameOptions = "ALLOWALL"
-		}},
-		{"x_frame_options_empty", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.XFrameOptions = ""
-		}},
-		{"sock_path_injection", func(_ *config.Config, _ *config.SiteConfig, sock *string) {
-			*sock = "/var/run/guardlab/nginx.sock;"
-		}},
-		{"sock_path_relative", func(_ *config.Config, _ *config.SiteConfig, sock *string) {
-			*sock = "nginx.sock"
-		}},
-		{"read_timeout_low", func(_ *config.Config, s *config.SiteConfig, _ *string) {
-			s.ReadTimeout = 5
-		}},
-		{"custom_limit_rate_zero", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+		{"custom_limit_rate_zero", CodeInvalidLimit, "limit_rate", func(_ *config.Config, s *config.SiteConfig, _ *string) {
 			s.LimitMode = "custom"
 			s.LimitRate = 0
+		}},
+		{"custom_limit_burst_zero", CodeInvalidLimit, "limit_burst", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.LimitMode = "custom"
+			s.LimitRate = 5
+			s.LimitBurst = 0
+		}},
+		{"custom_limit_conn_zero", CodeInvalidLimit, "limit_conn", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.LimitMode = "custom"
+			s.LimitRate = 5
+			s.LimitBurst = 10
+			s.LimitConn = 0
+		}},
+		{"access_scope_invalid", CodeInvalidAccessScope, "access_scope", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.AccessScope = "open"
+		}},
+		{"access_scope_empty", CodeInvalidAccessScope, "access_scope", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.AccessScope = ""
+		}},
+		{"x_frame_options_invalid", CodeInvalidHeader, "x_frame_options", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.XFrameOptions = "ALLOWALL"
+		}},
+		{"x_frame_options_empty", CodeInvalidHeader, "x_frame_options", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.XFrameOptions = ""
+		}},
+		{"sock_path_injection", CodeInvalidPath, "sock_path", func(_ *config.Config, _ *config.SiteConfig, sock *string) {
+			*sock = "/var/run/guardlab/nginx.sock;"
+		}},
+		{"sock_path_relative", CodeInvalidPath, "sock_path", func(_ *config.Config, _ *config.SiteConfig, sock *string) {
+			*sock = "nginx.sock"
+		}},
+		{"read_timeout_low", CodeInvalidTimeout, "read_timeout", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.ReadTimeout = 5
+		}},
+		{"allowlist_only_empty", CodeMissingAllowlist, "allow_cidrs", func(_ *config.Config, s *config.SiteConfig, _ *string) {
+			s.AccessScope = "allowlist_only"
+			s.AllowCIDRs = nil
 		}},
 	}
 
@@ -187,16 +278,40 @@ func TestValidateRejectsDirectiveInjection(t *testing.T) {
 			sock := "/var/run/guardlab/nginx.sock"
 			tc.mutate(&cfg, &s, &sock)
 			cfg.Sites = []config.SiteConfig{s}
-			if _, err := ValidateAndRender(cfg, validBaseLuci(), sock, noopValidateCert); err == nil {
-				t.Errorf("%s: expected validation error, got nil", tc.name)
+			_, err := ValidateAndRender(cfg, validBaseLuci(), sock, noopValidateCert)
+			ve := assertValidationCode(t, err, tc.wantCode)
+			if ve.Field != tc.wantField {
+				t.Errorf("%s: expected field %q, got %q", tc.name, tc.wantField, ve.Field)
 			}
 		})
 	}
+
+	t.Run("default_cert_validator_uses_usable_pair_check", func(t *testing.T) {
+		cfg := validBaseConfig()
+		cfg.Sites = []config.SiteConfig{validBaseSite("nas")}
+		_, err := ValidateAndRender(cfg, validBaseLuci(), "", nil)
+		ve := assertValidationCode(t, err, CodeInvalidCert)
+		if ve.SiteID != "nas" || ve.Field != "cert_path" {
+			t.Errorf("unexpected ValidationError metadata: %+v", ve)
+		}
+	})
+
+	t.Run("expired_cert_rejected_with_invalid_cert_code", func(t *testing.T) {
+		cfg := validBaseConfig()
+		cfg.Sites = []config.SiteConfig{validBaseSite("nas")}
+		_, err := ValidateAndRender(cfg, validBaseLuci(), "", func(string, string) error {
+			return errors.New("certificate is expired")
+		})
+		ve := assertValidationCode(t, err, CodeInvalidCert)
+		if ve.SiteID != "nas" {
+			t.Errorf("expected site_id=nas, got %q", ve.SiteID)
+		}
+	})
 }
 
 func TestPortIsolationAndSiteConflicts(t *testing.T) {
 	luci := config.LuciEntryConfig{
-		ListenIP:     "192.168.18.1",
+		ListenIP:     "192.0.2.1",
 		HTTPEnabled:  true,
 		HTTPPort:     80,
 		HTTPSEnabled: true,
@@ -213,8 +328,10 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		s.ListenPort = 80
 		s.TLS = false
 		cfg.Sites = []config.SiteConfig{s}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error when site uses LuCI HTTP port")
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		ve := assertValidationCode(t, err, CodePortConflictLuci)
+		if ve.SiteID != "s1" || ve.Field != "listen_port" {
+			t.Errorf("unexpected error metadata: %+v", ve)
 		}
 	})
 
@@ -224,23 +341,21 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		s.ListenIP = ""
 		s.ListenPort = 443
 		cfg.Sites = []config.SiteConfig{s}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error when site uses LuCI HTTPS port")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodePortConflictLuci)
 	})
 
 	t.Run("duplicate_ip_port_domain", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s1 := validBaseSite("s1")
-		s1.ListenIP = "192.168.18.1"
-		s1.Domains = []string{"Nas.Example.com"}
+		s1.ListenIP = "198.51.100.1"
+		s1.Domains = []string{"Nas.Example.test"}
 		s2 := validBaseSite("s2")
-		s2.ListenIP = "192.168.18.1"
-		s2.Domains = []string{"nas.example.com"}
+		s2.ListenIP = "198.51.100.1"
+		s2.Domains = []string{"nas.example.test"}
 		cfg.Sites = []config.SiteConfig{s1, s2}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error on duplicate (listen_ip, port, domain)")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodeDomainConflict)
 	})
 
 	t.Run("wildcard_overlaps_specific_ipv4", func(t *testing.T) {
@@ -248,11 +363,10 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		s1 := validBaseSite("s1")
 		s1.ListenIP = ""
 		s2 := validBaseSite("s2")
-		s2.ListenIP = "192.168.18.1"
+		s2.ListenIP = "198.51.100.1"
 		cfg.Sites = []config.SiteConfig{s1, s2}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error on wildcard/specific IPv4 overlap")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodeDomainConflict)
 	})
 
 	t.Run("zero_ipv4_overlaps_specific_ipv4", func(t *testing.T) {
@@ -260,11 +374,10 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		s1 := validBaseSite("s1")
 		s1.ListenIP = "0.0.0.0"
 		s2 := validBaseSite("s2")
-		s2.ListenIP = "192.168.18.1"
+		s2.ListenIP = "198.51.100.1"
 		cfg.Sites = []config.SiteConfig{s1, s2}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error on 0.0.0.0/specific IPv4 overlap")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodeDomainConflict)
 	})
 
 	t.Run("wildcard_ipv6_overlaps_specific_ipv6", func(t *testing.T) {
@@ -273,105 +386,164 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		s1.ListenIP = ""
 		s1.IPv6 = true
 		s2 := validBaseSite("s2")
-		s2.ListenIP = "fd00::1"
+		s2.ListenIP = "2001:db8::1"
 		cfg.Sites = []config.SiteConfig{s1, s2}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error on wildcard IPv6/specific IPv6 overlap")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodeDomainConflict)
 	})
 
 	t.Run("tls_mismatch_same_port", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s1 := validBaseSite("s1")
-		s1.Domains = []string{"a.example.com"}
+		s1.Domains = []string{"a.example.test"}
 		s1.TLS = true
 		s2 := validBaseSite("s2")
-		s2.Domains = []string{"b.example.com"}
+		s2.Domains = []string{"b.example.test"}
 		s2.TLS = false
 		cfg.Sites = []config.SiteConfig{s1, s2}
-		if _, err := ValidateAndRender(cfg, luci, "", noopValidateCert); err == nil {
-			t.Errorf("expected error on TLS mismatch on same listening socket")
-		}
+		_, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		assertValidationCode(t, err, CodeTLSMismatch)
 	})
 
-	t.Run("shared_port_different_domains_single_fallback", func(t *testing.T) {
+	t.Run("shared_port_different_domains_single_fallback_and_groups", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s1 := validBaseSite("s1")
-		s1.Domains = []string{"a.example.com"}
+		s1.Domains = []string{"a.example.test"}
 		s2 := validBaseSite("s2")
-		s2.Domains = []string{"b.example.com"}
+		s2.Domains = []string{"b.example.test"}
 		s2.IPv6 = true
 		disabled := validBaseSite("disabled")
 		disabled.Enabled = false
-		disabled.ListenPort = 80 // must be ignored
+		disabled.ListenPort = 80
 		cfg.Sites = []config.SiteConfig{s1, s2, disabled}
 
-		files, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := strings.Count(files.SitesConf, "default_server;"); got != 2 {
-			t.Errorf("expected 2 default_server listen lines (IPv4+IPv6), got %d:\n%s", got, files.SitesConf)
+		if res.EnabledSites != 2 || res.TotalSites != 3 {
+			t.Errorf("unexpected site counts: enabled=%d total=%d", res.EnabledSites, res.TotalSites)
 		}
-		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
-			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		wantGroups := []ListenerGroup{
+			{Bind: "", Port: 8443, TLS: true, SNIFallback: true},
+			{Bind: "::", Port: 8443, TLS: true, SNIFallback: true},
 		}
-		if got := strings.Count(files.SitesConf, "listen [::]:8443 ssl default_server;"); got != 1 {
-			t.Errorf("expected 1 IPv6 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		if !reflect.DeepEqual(res.ListenerGroups, wantGroups) {
+			t.Errorf("unexpected listener groups: got %+v want %+v", res.ListenerGroups, wantGroups)
 		}
-		if got := strings.Count(files.SitesConf, "ssl_reject_handshake on;"); got != 2 {
-			t.Errorf("expected 2 ssl_reject_handshake blocks (IPv4+IPv6), got %d", got)
+		if !reflect.DeepEqual(res.AutoExemptPorts, []string{"8443"}) {
+			t.Errorf("unexpected auto exempt ports: %+v", res.AutoExemptPorts)
+		}
+		if got := strings.Count(res.Conf, "default_server;"); got != 2 {
+			t.Errorf("expected 2 default_server lines (IPv4+IPv6), got %d:\n%s", got, res.Conf)
+		}
+		if got := strings.Count(res.Conf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d", got)
+		}
+		if got := strings.Count(res.Conf, "listen [::]:8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv6 fallback listen line, got %d", got)
+		}
+		if got := strings.Count(res.Conf, "ssl_reject_handshake on;"); got != 2 {
+			t.Errorf("expected 2 ssl_reject_handshake blocks, got %d", got)
+		}
+	})
+
+	t.Run("shared_http_fallback_emits_site_id_and_probe_zero", func(t *testing.T) {
+		cfg := validBaseConfig()
+		s1 := validBaseSite("s1")
+		s1.Domains = []string{"a.example.test"}
+		s1.ListenPort = 8080
+		s1.TLS = false
+		s1.SNIFallback = false
+		s2 := validBaseSite("s2")
+		s2.Domains = []string{"b.example.test"}
+		s2.ListenPort = 8080
+		s2.TLS = false
+		s2.SNIFallback = true
+		cfg.Sites = []config.SiteConfig{s1, s2}
+
+		res, err := ValidateAndRender(cfg, luci, "/var/run/guardlab/nginx.sock", noopValidateCert)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		blocks := extractServerBlocks(res.Conf)
+		if len(blocks) != 3 {
+			t.Fatalf("expected 3 server blocks (1 fallback + 2 sites), got %d:\n%s", len(blocks), res.Conf)
+		}
+		fb := blocks[0]
+		for _, want := range []string{
+			"listen 8080 default_server;",
+			"server_tokens off;",
+			`set $gl_site_id "__fallback__";`,
+			"set $gl_site_probe 0;",
+			"access_log syslog:server=unix:/var/run/guardlab/nginx.sock,tag=guardlab_sec,nohostname guardlab_sec if=$gl_sec_log;",
+			"return 444;",
+		} {
+			if !strings.Contains(fb, want) {
+				t.Errorf("HTTP fallback block missing %q:\n%s", want, fb)
+			}
+		}
+
+		// When linkage mode is off, HTTP fallback must emit access_log off;
+		cfg.Linkage.Mode = "off"
+		resOff, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		fbOff := extractServerBlocks(resOff.Conf)[0]
+		if !strings.Contains(fbOff, "access_log off;") || strings.Contains(fbOff, "syslog:") {
+			t.Errorf("expected access_log off in HTTP fallback when linkage off:\n%s", fbOff)
 		}
 	})
 
 	t.Run("fallback_dedups_wildcard_ipv6_and_explicit_colon_colon", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s1 := validBaseSite("s1")
-		s1.Domains = []string{"a.example.com"}
+		s1.Domains = []string{"a.example.test"}
 		s1.ListenIP = ""
 		s1.IPv6 = true
 		s1.SNIFallback = true
 		s2 := validBaseSite("s2")
-		s2.Domains = []string{"b.example.com"}
+		s2.Domains = []string{"b.example.test"}
 		s2.ListenIP = "::"
 		s2.SNIFallback = true
 		cfg.Sites = []config.SiteConfig{s1, s2}
 
-		files, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
-			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		if got := strings.Count(res.Conf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, res.Conf)
 		}
-		if got := strings.Count(files.SitesConf, "listen [::]:8443 ssl default_server;"); got != 1 {
-			t.Errorf("expected 1 IPv6 fallback listen line (no duplicate), got %d:\n%s", got, files.SitesConf)
+		if got := strings.Count(res.Conf, "listen [::]:8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv6 fallback listen line, got %d:\n%s", got, res.Conf)
 		}
 	})
 
 	t.Run("fallback_does_not_leak_to_ipv6_when_sni_fallback_false", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s1 := validBaseSite("s1")
-		s1.Domains = []string{"a.example.com"}
+		s1.Domains = []string{"a.example.test"}
 		s1.ListenIP = ""
 		s1.IPv6 = false
 		s1.SNIFallback = true
 		s2 := validBaseSite("s2")
-		s2.Domains = []string{"b.example.com"}
+		s2.Domains = []string{"b.example.test"}
 		s2.ListenIP = ""
 		s2.IPv6 = true
 		s2.SNIFallback = false
 		cfg.Sites = []config.SiteConfig{s1, s2}
 
-		files, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, luci, "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := strings.Count(files.SitesConf, "listen 8443 ssl default_server;"); got != 1 {
-			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, files.SitesConf)
+		if got := strings.Count(res.Conf, "listen 8443 ssl default_server;"); got != 1 {
+			t.Errorf("expected 1 IPv4 fallback listen line, got %d:\n%s", got, res.Conf)
 		}
-		if strings.Contains(files.SitesConf, "listen [::]:8443 ssl default_server;") {
-			t.Errorf("must not emit IPv6 fallback when only IPv4 site enabled SNIFallback:\n%s", files.SitesConf)
+		if strings.Contains(res.Conf, "listen [::]:8443 ssl default_server;") {
+			t.Errorf("must not emit IPv6 fallback when only IPv4 site enabled SNIFallback:\n%s", res.Conf)
 		}
 	})
 }
@@ -385,17 +557,17 @@ func TestRenderAccessScopeThreeStates(t *testing.T) {
 		s.DenyCIDRs = []string{"203.0.113.0/24"}
 		cfg.Sites = []config.SiteConfig{s}
 
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		allowIdx := strings.Index(files.SitesConf, "allow 203.0.113.10;")
-		denyIdx := strings.Index(files.SitesConf, "deny 203.0.113.0/24;")
+		allowIdx := strings.Index(res.Conf, "allow 203.0.113.10;")
+		denyIdx := strings.Index(res.Conf, "deny 203.0.113.0/24;")
 		if allowIdx < 0 || denyIdx < 0 || allowIdx >= denyIdx {
-			t.Errorf("expected allow before deny in public scope:\n%s", files.SitesConf)
+			t.Errorf("expected allow before deny in public scope:\n%s", res.Conf)
 		}
-		if strings.Contains(files.SitesConf, "deny all;") || strings.Contains(files.SitesConf, "restrict_locally") {
-			t.Errorf("public scope must not emit deny all or restrict_locally:\n%s", files.SitesConf)
+		if strings.Contains(res.Conf, "deny all;") || strings.Contains(res.Conf, "restrict_locally") {
+			t.Errorf("public scope must not emit deny all or restrict_locally:\n%s", res.Conf)
 		}
 	})
 
@@ -404,32 +576,23 @@ func TestRenderAccessScopeThreeStates(t *testing.T) {
 		s := validBaseSite("lan")
 		s.AccessScope = "lan_only"
 		s.AllowCIDRs = []string{"198.51.100.5"}
-		s.DenyCIDRs = []string{"192.168.18.99"}
+		s.DenyCIDRs = []string{"198.51.100.99"}
 		cfg.Sites = []config.SiteConfig{s}
 
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		denyIdx := strings.Index(files.SitesConf, "deny 192.168.18.99;")
-		restrictIdx := strings.Index(files.SitesConf, "include restrict_locally;")
+		denyIdx := strings.Index(res.Conf, "deny 198.51.100.99;")
+		restrictIdx := strings.Index(res.Conf, "include restrict_locally;")
 		if denyIdx < 0 || restrictIdx < 0 || denyIdx >= restrictIdx {
-			t.Errorf("expected deny_cidrs before include restrict_locally:\n%s", files.SitesConf)
+			t.Errorf("expected deny_cidrs before include restrict_locally:\n%s", res.Conf)
 		}
-		if strings.Contains(files.SitesConf, "allow 198.51.100.5;") {
-			t.Errorf("lan_only must ignore allow_cidrs:\n%s", files.SitesConf)
+		if strings.Contains(res.Conf, "allow 198.51.100.5;") {
+			t.Errorf("lan_only must ignore allow_cidrs:\n%s", res.Conf)
 		}
-	})
-
-	t.Run("allowlist_only_empty_errors", func(t *testing.T) {
-		cfg := validBaseConfig()
-		s := validBaseSite("wl")
-		s.AccessScope = "allowlist_only"
-		s.AllowCIDRs = nil
-		cfg.Sites = []config.SiteConfig{s}
-
-		if _, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert); err == nil {
-			t.Errorf("expected error when allowlist_only has empty allow_cidrs")
+		if len(res.AutoExemptPorts) != 0 {
+			t.Errorf("lan_only site must not be auto-exempted, got %+v", res.AutoExemptPorts)
 		}
 	})
 
@@ -437,75 +600,84 @@ func TestRenderAccessScopeThreeStates(t *testing.T) {
 		cfg := validBaseConfig()
 		s := validBaseSite("wl")
 		s.AccessScope = "allowlist_only"
+		s.DenyCIDRs = []string{"203.0.113.50"}
 		s.AllowCIDRs = []string{"203.0.113.10/32", "2001:db8::/32"}
 		cfg.Sites = []config.SiteConfig{s}
 
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		allowIdx := strings.Index(files.SitesConf, "allow 203.0.113.10/32;")
-		denyAllIdx := strings.Index(files.SitesConf, "deny all;")
-		if allowIdx < 0 || denyAllIdx < 0 || allowIdx >= denyAllIdx {
-			t.Errorf("expected allow before deny all:\n%s", files.SitesConf)
+		denyIdx := strings.Index(res.Conf, "deny 203.0.113.50;")
+		allowIdx := strings.Index(res.Conf, "allow 203.0.113.10/32;")
+		denyAllIdx := strings.Index(res.Conf, "deny all;")
+		if denyIdx < 0 || allowIdx < 0 || denyAllIdx < 0 || denyIdx >= allowIdx || allowIdx >= denyAllIdx {
+			t.Errorf("expected deny -> allow -> deny all order:\n%s", res.Conf)
 		}
-		if strings.Contains(files.SitesConf, "restrict_locally") {
-			t.Errorf("allowlist_only must not include restrict_locally:\n%s", files.SitesConf)
+		if strings.Contains(res.Conf, "restrict_locally") {
+			t.Errorf("allowlist_only must not include restrict_locally:\n%s", res.Conf)
 		}
 	})
 }
 
-func TestRenderHTTPAndSitesContract(t *testing.T) {
+func TestSingleFileContractIsolationAndHeaders(t *testing.T) {
 	t.Run("zero_enabled_sites_placeholder", func(t *testing.T) {
 		cfg := validBaseConfig()
 		s := validBaseSite("disabled")
 		s.Enabled = false
 		cfg.Sites = []config.SiteConfig{s}
 
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.HasPrefix(files.HTTPConf, "#") || !strings.HasPrefix(files.SitesConf, "#") {
-			t.Errorf("expected comment-only placeholders, got:\nHTTP:\n%s\nSITES:\n%s", files.HTTPConf, files.SitesConf)
+		want := ManagedHeader + "\n# No enabled proxy sites.\n"
+		if res.Conf != want {
+			t.Errorf("unexpected empty render:\ngot:  %q\nwant: %q", res.Conf, want)
 		}
-		if strings.Contains(files.HTTPConf, "map ") || strings.Contains(files.SitesConf, "server {") {
-			t.Errorf("expected no directives in placeholders")
+		if res.EnabledSites != 0 || res.TotalSites != 1 {
+			t.Errorf("unexpected counts: enabled=%d total=%d", res.EnabledSites, res.TotalSites)
+		}
+		if len(res.ListenerGroups) != 0 {
+			t.Errorf("expected no listener groups, got %+v", res.ListenerGroups)
 		}
 	})
 
-	t.Run("full_contract_and_limit_modes", func(t *testing.T) {
+	t.Run("full_v2_contract", func(t *testing.T) {
 		cfg := validBaseConfig()
 		cfg.Linkage.ExtraProbePaths = []string{"/secret.bak", "/custom/admin/"}
 
-		sOff := validBaseSite("a-b")
-		sOff.Domains = []string{"off.example.com"}
+		sOff := validBaseSite("site_off")
+		sOff.Domains = []string{"off.example.test"}
 		sOff.ListenPort = 8080
 		sOff.TLS = false
 		sOff.LimitMode = "off"
 		sOff.SecurityHeaders = true
 		sOff.XFrameOptions = "off"
 		sOff.WebSocket = false
-		sOff.Upstream = "https://192.168.18.3:8443"
+		sOff.ProbeBlock = false
+		sOff.LinkageMode = "off"
+		sOff.Upstream = "https://198.51.100.3:8443"
 		sOff.UpstreamInsecure = true
 
-		sRelaxed := validBaseSite("a_b")
-		sRelaxed.Domains = []string{"relaxed.example.com"}
+		sRelaxed := validBaseSite("site_relaxed_0123456")
+		sRelaxed.Domains = []string{"relaxed.example.test"}
 		sRelaxed.ListenPort = 8443
 		sRelaxed.HSTS = true
 		sRelaxed.XFrameOptions = "DENY"
 		sRelaxed.LimitMode = "relaxed"
-		sRelaxed.Upstream = "https://192.168.18.4:443"
+		sRelaxed.Upstream = "https://198.51.100.4:443"
 		sRelaxed.UpstreamInsecure = false
 
-		sStrict := validBaseSite("strict_site")
-		sStrict.Domains = []string{"strict.example.com"}
+		sStrict := validBaseSite("site_relaxed_0123456_b")
+		sStrict.Domains = []string{"strict.example.test"}
 		sStrict.ListenPort = 9443
 		sStrict.LimitMode = "strict"
-		sStrict.ListenIP = "fe80::1"
+		sStrict.ListenIP = "2001:db8::1"
+		sStrict.LinkageMode = "monitor"
 
 		sCustom := validBaseSite("custom_site")
-		sCustom.Domains = []string{"*.custom.example.com"}
+		sCustom.Domains = []string{"*.custom.example.test"}
 		sCustom.ListenPort = 10443
 		sCustom.LimitMode = "custom"
 		sCustom.LimitRate = 12
@@ -514,68 +686,166 @@ func TestRenderHTTPAndSitesContract(t *testing.T) {
 		sCustom.MaxBodySize = "0"
 		sCustom.ReadTimeout = 300
 		sCustom.Upstream = "http://[::1]:8080/api"
-		sCustom.ProbeBlock = false
 
 		cfg.Sites = []config.SiteConfig{sOff, sRelaxed, sStrict, sCustom}
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "/var/run/guardlab/nginx.sock", noopValidateCert)
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "/var/run/guardlab/nginx.sock", noopValidateCert)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		// HTTP conf assertions
-		for _, want := range []string{
-			"server_tokens off;",
+		if !strings.HasPrefix(res.Conf, ManagedHeader+"\n") {
+			t.Fatalf("conf must start with ManagedHeader")
+		}
+
+		httpScope := extractHTTPScope(res.Conf)
+		// Directives strictly forbidden at http scope (must only live inside server blocks).
+		for _, line := range strings.Split(httpScope, "\n") {
+			trimmed := strings.TrimSpace(line)
+			for _, forbiddenDir := range []string{"server_tokens", "limit_req_status", "limit_conn_status"} {
+				if strings.HasPrefix(trimmed, forbiddenDir+" ") || strings.HasPrefix(trimmed, forbiddenDir+"\t") {
+					t.Errorf("http scope must NOT contain directive %q (line %q):\n%s", forbiddenDir, trimmed, httpScope)
+				}
+			}
+		}
+		if strings.Contains(httpScope, "zone=gl_conn:") {
+			t.Errorf("http scope must NOT contain shared zone=gl_conn:\n%s", httpScope)
+		}
+
+		for _, wantHTTP := range []string{
 			"map $status $gl_sec_log",
 			"map $http_upgrade $gl_conn_upgrade",
 			"map $uri $gl_probe_hit",
-			`~*^/\.env($|[/.]) 1;`,
-			`~*^/\.(git|svn|hg)(/|$) 1;`,
-			`~*^/(wp-login\.php|wp-admin(/|$)|xmlrpc\.php) 1;`,
-			`~*^/(phpmyadmin|pma|adminer\.php)(/|$) 1;`,
-			`~*^/(actuator|vendor/phpunit)(/|$) 1;`,
-			`~*^/cgi-bin/\.%2e 1;`,
+			"map $uri $gl_uri_cat",
+			`"probe:env"`,
+			`"probe:vcs"`,
+			`"probe:wp"`,
+			`"probe:dbadmin"`,
+			`"probe:framework"`,
+			`"probe:cgi"`,
+			`"probe:custom"`,
+			`"~*^/([A-Za-z0-9._-]{1,24})(?:$|/)" "seg:$1";`,
 			`~*^/secret\.bak($|/) 1;`,
 			`~*^/custom/admin/ 1;`,
+			`~*^/secret\.bak($|/) "probe:custom";`,
+			`~*^/custom/admin/ "probe:custom";`,
 			"log_format guardlab_sec escape=json",
-			`"$uri"`,
-			"limit_conn_zone $binary_remote_addr zone=gl_conn:4m;",
-			"limit_req_status 429;",
-			"limit_conn_status 429;",
+			`"site":"$gl_site_id"`,
+			`"ip":"$remote_addr"`,
+			`"host":"$host"`,
+			`"port":"$server_port"`,
+			`"status":$status`,
+			`"method":"$request_method"`,
+			`"uri_cat":"$gl_uri_cat"`,
+			`"probe":$gl_site_probe`,
+			`"limit":"$limit_req_status"`,
+			`"time":"$time_iso8601"`,
 			"rate=20r/s;",
 			"rate=5r/s;",
 			"rate=12r/s;",
 		} {
-			if !strings.Contains(files.HTTPConf, want) {
-				t.Errorf("HTTPConf missing %q:\n%s", want, files.HTTPConf)
+			if !strings.Contains(httpScope, wantHTTP) {
+				t.Errorf("http scope missing %q:\n%s", wantHTTP, httpScope)
 			}
 		}
 
-		// Ensure zone names are distinct (3 limit-enabled sites -> 3 limit_req_zone lines).
-		if got := strings.Count(files.HTTPConf, "limit_req_zone "); got != 3 {
-			t.Errorf("expected 3 limit_req_zone directives, got %d:\n%s", got, files.HTTPConf)
+		// Ensure per-site limit_req_zone and limit_conn_zone isolation (3 limit-enabled sites).
+		if got := strings.Count(httpScope, "limit_req_zone "); got != 3 {
+			t.Errorf("expected 3 limit_req_zone directives, got %d:\n%s", got, httpScope)
+		}
+		if got := strings.Count(httpScope, "limit_conn_zone "); got != 3 {
+			t.Errorf("expected 3 limit_conn_zone directives, got %d:\n%s", got, httpScope)
+		}
+		relaxedReq, relaxedConn := siteZones(sRelaxed.ID)
+		strictReq, strictConn := siteZones(sStrict.ID)
+		if relaxedReq == strictReq || relaxedConn == strictConn {
+			t.Fatalf("expected distinct zone names for sites sharing 16-char prefix")
+		}
+		if !strings.Contains(httpScope, "zone="+relaxedConn+":1m;") || !strings.Contains(httpScope, "zone="+strictConn+":1m;") {
+			t.Errorf("missing per-site limit_conn_zone entries in http scope:\n%s", httpScope)
 		}
 
-		// Privacy and excluded scope assertions on both files.
-		combined := files.HTTPConf + "\n" + files.SitesConf
+		// Privacy & scope exclusions across the entire file.
 		for _, forbidden := range []string{
 			"$request_uri",
 			"$args",
 			"$http_authorization",
 			"$http_cookie",
+			"$proxy_add_x_forwarded_for",
 			"set_real_ip_from",
+			"real_ip_header",
 			"auth_basic",
 			"stream",
 		} {
-			if strings.Contains(combined, forbidden) {
-				t.Errorf("rendered nginx config must not contain %q", forbidden)
+			if strings.Contains(res.Conf, forbidden) {
+				t.Errorf("rendered guardlab.conf must not contain %q", forbidden)
 			}
 		}
 
-		// Sites conf assertions
+		// Check mandatory direct-connection headers appear in all 4 site server blocks.
+		for _, hdr := range []string{
+			"proxy_set_header Host $http_host;",
+			"proxy_set_header X-Real-IP $remote_addr;",
+			"proxy_set_header X-Forwarded-For $remote_addr;",
+			"proxy_set_header X-Forwarded-Host $http_host;",
+			"proxy_set_header X-Forwarded-Proto $scheme;",
+			"proxy_set_header X-Forwarded-Port $server_port;",
+			`proxy_set_header Forwarded "";`,
+		} {
+			if got := strings.Count(res.Conf, hdr); got != 4 {
+				t.Errorf("expected %q in all 4 site blocks, got %d", hdr, got)
+			}
+		}
+
+		// WebSocket directives only in the 3 websocket-enabled sites.
+		if got := strings.Count(res.Conf, "proxy_http_version 1.1;"); got != 3 {
+			t.Errorf("expected 3 proxy_http_version directives, got %d", got)
+		}
+		if got := strings.Count(res.Conf, "proxy_set_header Upgrade $http_upgrade;"); got != 3 {
+			t.Errorf("expected 3 Upgrade directives, got %d", got)
+		}
+		if got := strings.Count(res.Conf, "proxy_set_header Connection $gl_conn_upgrade;"); got != 3 {
+			t.Errorf("expected 3 Connection directives, got %d", got)
+		}
+
+		// Verify per-server-block invariants.
+		blocks := extractServerBlocks(res.Conf)
+		for _, blk := range blocks {
+			if !strings.Contains(blk, "server_tokens off;") {
+				t.Errorf("every server block must contain server_tokens off:\n%s", blk)
+			}
+			if strings.Contains(blk, "server_name off.example.test;") {
+				if !strings.Contains(blk, `set $gl_site_id "site_off";`) {
+					t.Errorf("site_off missing gl_site_id:\n%s", blk)
+				}
+				if !strings.Contains(blk, "set $gl_site_probe 0;") || strings.Contains(blk, "if ($gl_probe_hit)") {
+					t.Errorf("site_off with probe_block=false must force gl_site_probe 0 and omit probe block:\n%s", blk)
+				}
+				if !strings.Contains(blk, "access_log off;") || strings.Contains(blk, "syslog:") {
+					t.Errorf("site_off with linkage_mode=off must emit access_log off:\n%s", blk)
+				}
+				if strings.Contains(blk, "limit_req_status") || strings.Contains(blk, "limit_conn_status") {
+					t.Errorf("site_off with limit_mode=off should omit limit statuses:\n%s", blk)
+				}
+			}
+			if strings.Contains(blk, "server_name relaxed.example.test;") {
+				if !strings.Contains(blk, "limit_req_status 429;") || !strings.Contains(blk, "limit_conn_status 429;") {
+					t.Errorf("relaxed site missing per-server 429 limit statuses:\n%s", blk)
+				}
+				if !strings.Contains(blk, "limit_conn "+relaxedConn+" 30;") {
+					t.Errorf("relaxed site missing isolated limit_conn zone:\n%s", blk)
+				}
+				idIdx := strings.Index(blk, `set $gl_site_id "site_relaxed_0123456";`)
+				probeIdx := strings.Index(blk, "set $gl_site_probe $gl_probe_hit;")
+				ifProbeIdx := strings.Index(blk, "if ($gl_probe_hit)")
+				if idIdx < 0 || probeIdx < 0 || ifProbeIdx < 0 || idIdx >= ifProbeIdx || probeIdx >= ifProbeIdx {
+					t.Errorf("gl_site_id and gl_site_probe must be set before if ($gl_probe_hit):\n%s", blk)
+				}
+			}
+		}
+
+		// Check IPv6 bind, TLS, upstream verify, body size, timeout.
 		for _, want := range []string{
-			"ssl_reject_handshake on;",
-			"return 444;",
-			"listen [fe80::1]:9443 ssl;",
+			"listen [2001:db8::1]:9443 ssl;",
 			"http2 on;",
 			"ssl_protocols TLSv1.2 TLSv1.3;",
 			"ssl_session_tickets off;",
@@ -586,179 +856,139 @@ func TestRenderHTTPAndSitesContract(t *testing.T) {
 			"proxy_ssl_verify on;",
 			"proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;",
 			"proxy_ssl_server_name on;",
-			"burst=60 nodelay;",
-			"limit_conn gl_conn 30;",
-			"burst=15 nodelay;",
-			"limit_conn gl_conn 10;",
-			"burst=25 nodelay;",
-			"limit_conn gl_conn 8;",
 			"client_max_body_size 0;",
 			"proxy_read_timeout 300s;",
-			"syslog:server=unix:/var/run/guardlab/nginx.sock,tag=guardlab_sec,nohostname guardlab_sec if=$gl_sec_log;",
 		} {
-			if !strings.Contains(files.SitesConf, want) {
-				t.Errorf("SitesConf missing %q:\n%s", want, files.SitesConf)
-			}
-		}
-		if got := strings.Count(files.SitesConf, "limit_req zone="); got != 3 {
-			t.Errorf("expected 3 limit_req directives (off site omitted), got %d", got)
-		}
-		if got := strings.Count(files.SitesConf, "X-Frame-Options"); got != 3 {
-			t.Errorf("expected 3 X-Frame-Options headers (DENY + 2x SAMEORIGIN, off omitted), got %d", got)
-		}
-	})
-
-	t.Run("linkage_disabled_omits_syslog", func(t *testing.T) {
-		cfg := validBaseConfig()
-		cfg.Linkage.Enabled = false
-		sHTTP := validBaseSite("h")
-		sHTTP.ListenPort = 8080
-		sHTTP.TLS = false
-		cfg.Sites = []config.SiteConfig{sHTTP}
-
-		files, err := ValidateAndRender(cfg, validBaseLuci(), "/var/run/guardlab/nginx.sock", noopValidateCert)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if strings.Contains(files.HTTPConf, "syslog:") || strings.Contains(files.SitesConf, "syslog:") {
-			t.Errorf("expected zero syslog lines when linkage disabled:\n%s", files.SitesConf)
-		}
-	})
-
-	t.Run("render_nginx_uci_contract", func(t *testing.T) {
-		orig := `config main 'global'
-	option uci_enable 'true'
-
-config server '_lan'
-	list listen '443 ssl default_server'
-	list listen '[::]:443 ssl default_server'
-	list server_name '_lan'
-	list include 'restrict_locally'
-	list include 'conf.d/*.locations'
-	option uci_manage_ssl 'self-signed'
-	option ssl_certificate '/etc/nginx/conf.d/_lan.crt'
-	option ssl_certificate_key '/etc/nginx/conf.d/_lan.key'
-	option ssl_session_cache 'shared:SSL:32k'
-	option ssl_session_timeout '64m'
-
-config server '_redirect2ssl'
-	list listen '80'
-	option server_name '_redirect2ssl'
-	option return '302 https://$host$request_uri'
-
-config server 'custom_keep'
-	list listen '127.0.0.1:9001'
-	option server_name 'local'
-`
-		// Disable HTTPS -> strip uci_manage_ssl, ssl_certificate*, ssl_session_*, _redirect2ssl.
-		// IPv6 ListenIP must be bracketed.
-		httpOnly := config.LuciEntryConfig{
-			ListenIP:    "fe80::1",
-			HTTPEnabled: true,
-			HTTPPort:    80,
-			LanOnly:     true,
-		}
-		out, err := RenderNginxUCI(httpOnly, orig)
-		if err != nil {
-			t.Fatalf("RenderNginxUCI httpOnly failed: %v", err)
-		}
-		for _, want := range []string{
-			"config main 'global'",
-			"option uci_enable 'true'",
-			"list listen '[fe80::1]:80 default_server'",
-			"list server_name '_lan'",
-			"list include 'restrict_locally'",
-			"list include 'conf.d/*.locations'",
-			"config server 'custom_keep'",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("httpOnly UCI missing %q:\n%s", want, out)
-			}
-		}
-		for _, forbidden := range []string{
-			"uci_manage_ssl",
-			"ssl_certificate",
-			"ssl_session_",
-			"_redirect2ssl",
-		} {
-			if strings.Contains(out, forbidden) {
-				t.Errorf("httpOnly UCI must not contain %q:\n%s", forbidden, out)
+			if !strings.Contains(res.Conf, want) {
+				t.Errorf("rendered guardlab.conf missing %q:\n%s", want, res.Conf)
 			}
 		}
 
-		// Enable HTTP+HTTPS+Redirect+IPv6 wildcard -> adds _redirect2ssl and [::] listens.
-		dualRedirect := config.LuciEntryConfig{
-			ListenIP:      "",
-			IPv6:          true,
-			HTTPEnabled:   true,
-			HTTPPort:      80,
-			HTTPSEnabled:  true,
-			HTTPSPort:     8443,
-			CertPath:      "/etc/ssl/acme/router.fullchain.crt",
-			KeyPath:       "/etc/ssl/acme/router.key",
-			RedirectHTTPS: true,
-			LanOnly:       false,
-		}
-		out2, err := RenderNginxUCI(dualRedirect, orig)
+		// Linkage off globally forces access_log off on all sites even when site linkage_mode=inherit/monitor.
+		cfg.Linkage.Mode = "off"
+		resOff, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
 		if err != nil {
-			t.Fatalf("RenderNginxUCI dualRedirect failed: %v", err)
+			t.Fatalf("unexpected error with linkage mode off: %v", err)
 		}
-		for _, want := range []string{
-			"list listen '8443 ssl default_server'",
-			"list listen '[::]:8443 ssl default_server'",
-			"list server_name '_lan'",
-			"list include 'conf.d/*.locations'",
-			"option ssl_certificate '/etc/ssl/acme/router.fullchain.crt'",
-			"option ssl_certificate_key '/etc/ssl/acme/router.key'",
-			"config server '_redirect2ssl'",
-			"list listen '80'",
-			"list listen '[::]:80'",
-			"302 https://$host:8443$request_uri",
-		} {
-			if !strings.Contains(out2, want) {
-				t.Errorf("dualRedirect UCI missing %q:\n%s", want, out2)
-			}
+		if strings.Contains(resOff.Conf, "syslog:") {
+			t.Errorf("expected zero syslog directives when linkage mode off:\n%s", resOff.Conf)
 		}
-		if strings.Contains(out2, "restrict_locally") || strings.Contains(out2, "uci_manage_ssl") {
-			t.Errorf("dualRedirect UCI must omit restrict_locally and uci_manage_ssl:\n%s", out2)
-		}
-	})
-
-	t.Run("specific_ipv6_round_trip", func(t *testing.T) {
-		orig := `config main 'global'
-	option uci_enable 'true'
-
-config server '_lan'
-	list listen '[fd00::1]:80 default_server'
-	list server_name '_lan'
-	list include 'restrict_locally'
-	list include 'conf.d/*.locations'
-`
-		parsed, err := config.ParseNginxUCI(strings.NewReader(orig))
-		if err != nil {
-			t.Fatalf("ParseNginxUCI failed: %v", err)
-		}
-		rendered, err := RenderNginxUCI(parsed, orig)
-		if err != nil {
-			t.Fatalf("RenderNginxUCI failed: %v", err)
-		}
-		if !strings.Contains(rendered, "list listen '[fd00::1]:80 default_server'") {
-			t.Errorf("expected specific IPv6 listen line preserved:\n%s", rendered)
-		}
-		if strings.Contains(rendered, "list listen '80 default_server'") || strings.Contains(rendered, "list listen '[::]:80 default_server'") {
-			t.Errorf("specific IPv6 must not widen to wildcard listeners:\n%s", rendered)
-		}
-		reparsed, err := config.ParseNginxUCI(strings.NewReader(rendered))
-		if err != nil {
-			t.Fatalf("re-ParseNginxUCI failed: %v", err)
-		}
-		if reparsed != parsed {
-			t.Fatalf("round-trip mismatch: got %+v, want %+v", reparsed, parsed)
+		if got := strings.Count(resOff.Conf, "access_log off;"); got < 4 {
+			t.Errorf("expected access_log off in every server block when linkage mode off, got %d", got)
 		}
 	})
 }
 
-func TestApplySitesRollbackAndBootSafe(t *testing.T) {
+func TestDetectExternalRealIP(t *testing.T) {
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf.d")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uciPath := filepath.Join(dir, "nginx")
+
+	// GuardLab files and commented directives must NOT trigger.
+	if err := os.WriteFile(filepath.Join(confDir, ManagedConfName), []byte("set_real_ip_from 198.51.100.0/24;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "custom.conf"), []byte("# set_real_ip_from 198.51.100.0/24;\nlisten 80; # real_ip_header X-Forwarded-For;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uciPath, []byte("# option real_ip_header 'X-Forwarded-For'\nconfig server '_lan'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if DetectExternalRealIP(confDir, uciPath) {
+		t.Errorf("expected false when only GuardLab files and comments mention real_ip")
+	}
+
+	// Third-party .conf with active set_real_ip_from triggers true.
+	customPath := filepath.Join(confDir, "thirdparty.conf")
+	origThirdParty := "server {\n    set_real_ip_from 198.51.100.0/24;\n}\n"
+	if err := os.WriteFile(customPath, []byte(origThirdParty), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !DetectExternalRealIP(confDir, uciPath) {
+		t.Errorf("expected true when thirdparty.conf has set_real_ip_from")
+	}
+	gotThirdParty, _ := os.ReadFile(customPath)
+	if string(gotThirdParty) != origThirdParty {
+		t.Errorf("DetectExternalRealIP must never modify third-party files")
+	}
+
+	// Remove thirdparty.conf and test real_ip_header inside uciConfPath.
+	if err := os.Remove(customPath); err != nil {
+		t.Fatal(err)
+	}
+	if DetectExternalRealIP(confDir, uciPath) {
+		t.Errorf("expected false after removing thirdparty.conf")
+	}
+	if err := os.WriteFile(uciPath, []byte("config main 'global'\n\toption real_ip_header 'X-Forwarded-For'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !DetectExternalRealIP(confDir, uciPath) {
+		t.Errorf("expected true when uciConfPath has real_ip_header")
+	}
+}
+
+func TestOwnershipAndLegacyGuard(t *testing.T) {
+	cfg := validBaseConfig()
+	cfg.Sites = []config.SiteConfig{validBaseSite("nas")}
+	luci := validBaseLuci()
+
+	t.Run("unmanaged_guardlab_conf_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		confDir := filepath.Join(dir, "conf.d")
+		bakDir := filepath.Join(dir, "bak")
+		if err := os.MkdirAll(confDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		orig := "# Manual nginx config\nserver { listen 9999; }\n"
+		dst := filepath.Join(confDir, ManagedConfName)
+		if err := os.WriteFile(dst, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := ApplySites(cfg, luci, ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ValidateCert: noopValidateCert,
+			RunTest:      func(string) error { t.Fatal("RunTest must not run"); return nil },
+		})
+		assertValidationCode(t, err, CodeUnmanagedFile)
+		got, _ := os.ReadFile(dst)
+		if string(got) != orig {
+			t.Errorf("unmanaged guardlab.conf must remain untouched")
+		}
+	})
+
+	t.Run("legacy_files_rejected", func(t *testing.T) {
+		for _, legacy := range []string{"guardlab-http.conf", "guardlab-sites.conf"} {
+			t.Run(legacy, func(t *testing.T) {
+				dir := t.TempDir()
+				confDir := filepath.Join(dir, "conf.d")
+				bakDir := filepath.Join(dir, "bak")
+				if err := os.MkdirAll(confDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				legacyPath := filepath.Join(confDir, legacy)
+				if err := os.WriteFile(legacyPath, []byte("# legacy\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				err := ApplySites(cfg, luci, ApplyOptions{
+					ConfDir:      confDir,
+					BackupDir:    bakDir,
+					ValidateCert: noopValidateCert,
+					RunTest:      func(string) error { t.Fatal("RunTest must not run"); return nil },
+				})
+				assertValidationCode(t, err, CodeLegacyFilesPresent)
+				if _, statErr := os.Stat(filepath.Join(confDir, ManagedConfName)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("guardlab.conf must not be created when legacy files exist")
+				}
+			})
+		}
+	})
+}
+
+func TestApplySitesAtomicPublishVerifyAndRollback(t *testing.T) {
 	dir := t.TempDir()
 	confDir := filepath.Join(dir, "conf.d")
 	bakDir := filepath.Join(dir, "bak")
@@ -767,14 +997,11 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origHTTP := "# original http\n"
-	origSites := "# original sites\n"
-	httpPath := filepath.Join(confDir, "guardlab-http.conf")
-	sitesPath := filepath.Join(confDir, "guardlab-sites.conf")
-	if err := os.WriteFile(httpPath, []byte(origHTTP), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sitesPath, []byte(origSites), 0o644); err != nil {
+	origConf := ManagedHeader + "\n# previous managed config\n"
+	dstPath := filepath.Join(confDir, ManagedConfName)
+	candPath := filepath.Join(confDir, candidateConfName)
+	bakPath := filepath.Join(bakDir, backupConfName)
+	if err := os.WriteFile(dstPath, []byte(origConf), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -782,44 +1009,162 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 	cfg.Sites = []config.SiteConfig{validBaseSite("nas")}
 	luci := validBaseLuci()
 
-	t.Run("test_failure_rolls_back_and_records_error", func(t *testing.T) {
-		reloadCalled := false
-		opts := ApplyOptions{
+	t.Run("test_failure_rolls_back_retests_and_reloads", func(t *testing.T) {
+		testCalls := 0
+		reloadCalls := 0
+		verifyCalled := false
+		err := ApplySites(cfg, luci, ApplyOptions{
 			ConfDir:      confDir,
 			BackupDir:    bakDir,
 			ErrorPath:    errPath,
 			SockPath:     "/var/run/guardlab/nginx.sock",
 			ValidateCert: noopValidateCert,
 			RunTest: func(string) error {
-				return errors.New("nginx: invalid directive")
-			},
-			RunReload: func() error {
-				reloadCalled = true
+				testCalls++
+				if testCalls == 1 {
+					return errors.New("nginx: invalid directive")
+				}
 				return nil
 			},
+			RunReload: func() error {
+				reloadCalls++
+				return nil
+			},
+			VerifyApplied: func(RenderResult) error {
+				verifyCalled = true
+				return nil
+			},
+		})
+		assertValidationCode(t, err, CodeTestFailed)
+		if testCalls != 2 || reloadCalls != 1 || verifyCalled {
+			t.Errorf("expected test=2 reload=1 verify=false, got test=%d reload=%d verify=%v", testCalls, reloadCalls, verifyCalled)
 		}
-
-		err := ApplySites(cfg, luci, opts)
-		if err == nil {
-			t.Fatalf("expected error on failing RunTest")
+		got, _ := os.ReadFile(dstPath)
+		if string(got) != origConf {
+			t.Errorf("expected byte-for-byte rollback, got %q", got)
 		}
-		if reloadCalled {
-			t.Errorf("RunReload must not be called on failed RunTest")
-		}
-		gotHTTP, _ := os.ReadFile(httpPath)
-		gotSites, _ := os.ReadFile(sitesPath)
-		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
-			t.Errorf("expected byte-for-byte rollback, got HTTP=%q SITES=%q", gotHTTP, gotSites)
+		if _, statErr := os.Stat(candPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("candidate file must be removed on exit")
 		}
 		le := ReadLastError(errPath)
 		if le == nil || le.Stage != "test" || !strings.Contains(le.Message, "invalid directive") {
 			t.Errorf("unexpected LastError: %+v", le)
 		}
+		// Backup filename must not end with .conf.
+		entries, _ := os.ReadDir(bakDir)
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".conf") {
+				t.Errorf("backup file must not end with .conf: %s", e.Name())
+			}
+		}
 	})
 
-	t.Run("boot_safe_returns_nil_and_writes_error", func(t *testing.T) {
-		reloadCalled := false
-		opts := ApplyOptions{
+	t.Run("reload_failure_rolls_back_retests_and_reloads", func(t *testing.T) {
+		testCalls := 0
+		reloadCalls := 0
+		err := ApplySites(cfg, luci, ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ErrorPath:    errPath,
+			SockPath:     "/var/run/guardlab/nginx.sock",
+			ValidateCert: noopValidateCert,
+			RunTest: func(string) error {
+				testCalls++
+				return nil
+			},
+			RunReload: func() error {
+				reloadCalls++
+				if reloadCalls == 1 {
+					return errors.New("reload failed")
+				}
+				return nil
+			},
+		})
+		assertValidationCode(t, err, CodeReloadFailed)
+		if testCalls != 2 || reloadCalls != 2 {
+			t.Errorf("expected test=2 reload=2, got test=%d reload=%d", testCalls, reloadCalls)
+		}
+		got, _ := os.ReadFile(dstPath)
+		if string(got) != origConf {
+			t.Errorf("expected byte-for-byte rollback on reload failure")
+		}
+		le := ReadLastError(errPath)
+		if le == nil || le.Stage != "reload" || !strings.Contains(le.Message, "reload failed") {
+			t.Errorf("unexpected LastError: %+v", le)
+		}
+	})
+
+	t.Run("verify_failure_rolls_back_retests_and_reloads", func(t *testing.T) {
+		testCalls := 0
+		reloadCalls := 0
+		var seenResult RenderResult
+		err := ApplySites(cfg, luci, ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ErrorPath:    errPath,
+			SockPath:     "/var/run/guardlab/nginx.sock",
+			ValidateCert: noopValidateCert,
+			RunTest: func(string) error {
+				testCalls++
+				return nil
+			},
+			RunReload: func() error {
+				reloadCalls++
+				return nil
+			},
+			VerifyApplied: func(res RenderResult) error {
+				seenResult = res
+				return errors.New("worker PID did not rotate")
+			},
+		})
+		assertValidationCode(t, err, CodeVerifyFailed)
+		if seenResult.EnabledSites != 1 || len(seenResult.ListenerGroups) != 1 {
+			t.Errorf("VerifyApplied did not receive expected RenderResult: %+v", seenResult)
+		}
+		if testCalls != 2 || reloadCalls != 2 {
+			t.Errorf("expected test=2 reload=2 after verify failure, got test=%d reload=%d", testCalls, reloadCalls)
+		}
+		got, _ := os.ReadFile(dstPath)
+		if string(got) != origConf {
+			t.Errorf("expected byte-for-byte rollback on verify failure")
+		}
+		le := ReadLastError(errPath)
+		if le == nil || le.Stage != "verify" || !strings.Contains(le.Message, "worker PID did not rotate") {
+			t.Errorf("unexpected LastError: %+v", le)
+		}
+	})
+
+	t.Run("restore_test_failure_returns_restore_failed_and_preserves_backup", func(t *testing.T) {
+		err := ApplySites(cfg, luci, ApplyOptions{
+			ConfDir:      confDir,
+			BackupDir:    bakDir,
+			ErrorPath:    errPath,
+			SockPath:     "/var/run/guardlab/nginx.sock",
+			ValidateCert: noopValidateCert,
+			RunTest: func(string) error {
+				return errors.New("broken nginx test")
+			},
+			RunReload: func() error {
+				t.Fatal("RunReload must not run when restore nginx -t fails")
+				return nil
+			},
+		})
+		assertValidationCode(t, err, CodeRestoreFailed)
+		bakBytes, readErr := os.ReadFile(bakPath)
+		if readErr != nil {
+			t.Fatalf("backup file must be preserved on RESTORE_FAILED: %v", readErr)
+		}
+		if string(bakBytes) != origConf {
+			t.Errorf("preserved backup content mismatch: %q", bakBytes)
+		}
+		le := ReadLastError(errPath)
+		if le == nil || le.Stage != "restore" || !strings.Contains(le.Message, CodeRestoreFailed) {
+			t.Errorf("unexpected LastError on RESTORE_FAILED: %+v", le)
+		}
+	})
+
+	t.Run("boot_safe_returns_nil_and_records_error", func(t *testing.T) {
+		err := ApplySites(cfg, luci, ApplyOptions{
 			ConfDir:      confDir,
 			BackupDir:    bakDir,
 			ErrorPath:    errPath,
@@ -829,26 +1174,13 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 			RunTest: func(string) error {
 				return errors.New("boot test failure")
 			},
-			RunReload: func() error {
-				reloadCalled = true
-				return nil
-			},
-		}
-
-		if err := ApplySites(cfg, luci, opts); err != nil {
-			t.Fatalf("BootSafe must return nil on RunTest failure, got %v", err)
-		}
-		if reloadCalled {
-			t.Errorf("RunReload must not be called on failed BootSafe RunTest")
-		}
-		gotHTTP, _ := os.ReadFile(httpPath)
-		gotSites, _ := os.ReadFile(sitesPath)
-		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
-			t.Errorf("expected byte-for-byte rollback in BootSafe mode")
+		})
+		if err != nil {
+			t.Fatalf("BootSafe must return nil, got %v", err)
 		}
 		le := ReadLastError(errPath)
-		if le == nil || le.Stage != "test" || !strings.Contains(le.Message, "boot test failure") {
-			t.Errorf("unexpected LastError in BootSafe mode: %+v", le)
+		if le == nil || le.Stage != "restore" {
+			t.Errorf("expected recorded LastError under BootSafe, got %+v", le)
 		}
 	})
 
@@ -858,15 +1190,15 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 		badSite.Domains = []string{"bad;domain"}
 		badCfg.Sites = []config.SiteConfig{badSite}
 
-		opts := ApplyOptions{
+		err := ApplySites(badCfg, luci, ApplyOptions{
 			ConfDir:      confDir,
 			BackupDir:    bakDir,
 			ErrorPath:    errPath,
 			SockPath:     "/var/run/guardlab/nginx.sock",
 			BootSafe:     true,
 			ValidateCert: noopValidateCert,
-		}
-		if err := ApplySites(badCfg, luci, opts); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("BootSafe must return nil on validation error, got %v", err)
 		}
 		le := ReadLastError(errPath)
@@ -875,58 +1207,10 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 		}
 	})
 
-	t.Run("reload_failure_rolls_back_and_records_error", func(t *testing.T) {
-		opts := ApplyOptions{
-			ConfDir:      confDir,
-			BackupDir:    bakDir,
-			ErrorPath:    errPath,
-			SockPath:     "/var/run/guardlab/nginx.sock",
-			ValidateCert: noopValidateCert,
-			RunTest:      func(string) error { return nil },
-			RunReload:    func() error { return errors.New("reload failed") },
-		}
-		if err := ApplySites(cfg, luci, opts); err == nil {
-			t.Fatalf("expected error on failing RunReload")
-		}
-		gotHTTP, _ := os.ReadFile(httpPath)
-		gotSites, _ := os.ReadFile(sitesPath)
-		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
-			t.Errorf("expected byte-for-byte rollback on reload failure, got HTTP=%q SITES=%q", gotHTTP, gotSites)
-		}
-		le := ReadLastError(errPath)
-		if le == nil || le.Stage != "reload" || !strings.Contains(le.Message, "reload failed") {
-			t.Errorf("unexpected LastError on reload failure: %+v", le)
-		}
-	})
-
-	t.Run("boot_safe_reload_failure_rolls_back_and_returns_nil", func(t *testing.T) {
-		opts := ApplyOptions{
-			ConfDir:      confDir,
-			BackupDir:    bakDir,
-			ErrorPath:    errPath,
-			SockPath:     "/var/run/guardlab/nginx.sock",
-			BootSafe:     true,
-			ValidateCert: noopValidateCert,
-			RunTest:      func(string) error { return nil },
-			RunReload:    func() error { return errors.New("boot reload failed") },
-		}
-		if err := ApplySites(cfg, luci, opts); err != nil {
-			t.Fatalf("BootSafe must return nil on reload failure, got %v", err)
-		}
-		gotHTTP, _ := os.ReadFile(httpPath)
-		gotSites, _ := os.ReadFile(sitesPath)
-		if string(gotHTTP) != origHTTP || string(gotSites) != origSites {
-			t.Errorf("expected byte-for-byte rollback on BootSafe reload failure, got HTTP=%q SITES=%q", gotHTTP, gotSites)
-		}
-		le := ReadLastError(errPath)
-		if le == nil || le.Stage != "reload" || !strings.Contains(le.Message, "boot reload failed") {
-			t.Errorf("unexpected LastError on BootSafe reload failure: %+v", le)
-		}
-	})
-
-	t.Run("success_clears_error_and_reloads", func(t *testing.T) {
+	t.Run("success_publishes_verifies_clears_error_and_removes_cand", func(t *testing.T) {
 		reloadCalled := false
-		opts := ApplyOptions{
+		verifyCalled := false
+		err := ApplySites(cfg, luci, ApplyOptions{
 			ConfDir:      confDir,
 			BackupDir:    bakDir,
 			ErrorPath:    errPath,
@@ -937,180 +1221,55 @@ func TestApplySitesRollbackAndBootSafe(t *testing.T) {
 				reloadCalled = true
 				return nil
 			},
-		}
-		if err := ApplySites(cfg, luci, opts); err != nil {
+			VerifyApplied: func(res RenderResult) error {
+				verifyCalled = true
+				if res.EnabledSites != 1 {
+					t.Errorf("expected 1 enabled site in VerifyApplied, got %d", res.EnabledSites)
+				}
+				return nil
+			},
+		})
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !reloadCalled {
-			t.Errorf("expected RunReload to be called")
+		if !reloadCalled || !verifyCalled {
+			t.Errorf("expected reload and verify called, got reload=%v verify=%v", reloadCalled, verifyCalled)
 		}
 		if le := ReadLastError(errPath); le != nil {
 			t.Errorf("expected ErrorPath cleared on success, got %+v", le)
 		}
-		gotSites, _ := os.ReadFile(sitesPath)
-		if !strings.Contains(string(gotSites), "nas.example.com") {
-			t.Errorf("expected rendered site written to disk")
+		if _, statErr := os.Stat(candPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("candidate file must be removed after publish")
+		}
+		got, _ := os.ReadFile(dstPath)
+		if !strings.HasPrefix(string(got), ManagedHeader+"\n") || !strings.Contains(string(got), "nas.example.test") {
+			t.Errorf("unexpected published guardlab.conf:\n%s", got)
 		}
 	})
 
-	t.Run("rollback_removes_newly_created_files", func(t *testing.T) {
+	t.Run("rollback_removes_newly_created_file", func(t *testing.T) {
 		emptyDir := filepath.Join(dir, "empty-conf.d")
 		if err := os.MkdirAll(emptyDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		opts := ApplyOptions{
+		testCalls := 0
+		err := ApplySites(cfg, luci, ApplyOptions{
 			ConfDir:      emptyDir,
-			BackupDir:    bakDir,
+			BackupDir:    filepath.Join(dir, "empty-bak"),
 			ErrorPath:    errPath,
 			SockPath:     "/var/run/guardlab/nginx.sock",
 			ValidateCert: noopValidateCert,
-			RunTest:      func(string) error { return errors.New("boom") },
-		}
-		if err := ApplySites(cfg, luci, opts); err == nil {
-			t.Fatalf("expected error on failing RunTest")
-		}
-		for _, name := range []string{"guardlab-http.conf", "guardlab-sites.conf"} {
-			if _, err := os.Stat(filepath.Join(emptyDir, name)); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("expected %s removed on rollback, stat err=%v", name, err)
-			}
-		}
-	})
-}
-
-func TestApplyLuciEntryRollback(t *testing.T) {
-	dir := t.TempDir()
-	uciPath := filepath.Join(dir, "nginx")
-	bakDir := filepath.Join(dir, "bak")
-	origUCI := `config main 'global'
-	option uci_enable 'true'
-
-config server '_lan'
-	list listen '192.168.18.1:80 default_server'
-	list server_name '_lan'
-	list include 'restrict_locally'
-	list include 'conf.d/*.locations'
-`
-	if err := os.WriteFile(uciPath, []byte(origUCI), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	site := validBaseSite("nas")
-	site.ListenPort = 8443
-
-	t.Run("port_collision_rejected_before_disk", func(t *testing.T) {
-		entry := config.LuciEntryConfig{
-			ListenIP:     "192.168.18.1",
-			HTTPEnabled:  true,
-			HTTPPort:     80,
-			HTTPSEnabled: true,
-			HTTPSPort:    8443,
-			CertPath:     "/etc/ssl/acme/lan.crt",
-			KeyPath:      "/etc/ssl/acme/lan.key",
-			LanOnly:      true,
-		}
-		touched := false
-		opts := ApplyOptions{
-			BackupDir:    bakDir,
-			NginxUCIPath: uciPath,
-			ValidateCert: noopValidateCert,
-			RunInitLan:   func() error { touched = true; return nil },
-			RunTest:      func(string) error { touched = true; return nil },
-			RunReload:    func() error { touched = true; return nil },
-		}
-		if err := ApplyLuciEntry(entry, []config.SiteConfig{site}, opts); err == nil {
-			t.Fatalf("expected port collision error")
-		}
-		if touched {
-			t.Errorf("callbacks must not run on port collision")
-		}
-		got, _ := os.ReadFile(uciPath)
-		if string(got) != origUCI {
-			t.Errorf("UCI file must remain untouched on port collision")
-		}
-	})
-
-	t.Run("test_failure_restores_uci_and_runs_init_lan", func(t *testing.T) {
-		entry := config.LuciEntryConfig{
-			ListenIP:    "192.168.18.1",
-			HTTPEnabled: true,
-			HTTPPort:    8080,
-			LanOnly:     true,
-		}
-		initLanCalls := 0
-		reloadCalls := 0
-		var uciDuringTest string
-		var uciOnRollback string
-
-		opts := ApplyOptions{
-			BackupDir:    bakDir,
-			NginxUCIPath: uciPath,
-			ValidateCert: noopValidateCert,
-			RunInitLan: func() error {
-				initLanCalls++
-				if initLanCalls == 2 {
-					b, _ := os.ReadFile(uciPath)
-					uciOnRollback = string(b)
+			RunTest: func(string) error {
+				testCalls++
+				if testCalls == 1 {
+					return errors.New("boom")
 				}
 				return nil
 			},
-			RunTest: func(string) error {
-				b, _ := os.ReadFile(uciPath)
-				uciDuringTest = string(b)
-				return errors.New("bad uci")
-			},
-			RunReload: func() error {
-				reloadCalls++
-				return nil
-			},
-		}
-
-		if err := ApplyLuciEntry(entry, []config.SiteConfig{site}, opts); err == nil {
-			t.Fatalf("expected error on failing RunTest")
-		}
-		if !strings.Contains(uciDuringTest, "192.168.18.1:8080") {
-			t.Errorf("expected new UCI written before RunTest, got:\n%s", uciDuringTest)
-		}
-		if initLanCalls != 2 {
-			t.Errorf("expected RunInitLan called twice (apply + rollback), got %d", initLanCalls)
-		}
-		if uciOnRollback != origUCI {
-			t.Errorf("expected UCI already restored before rollback RunInitLan")
-		}
-		if reloadCalls != 0 {
-			t.Errorf("RunReload must not be called on failed RunTest")
-		}
-		got, _ := os.ReadFile(uciPath)
-		if string(got) != origUCI {
-			t.Errorf("expected byte-for-byte restore of /etc/config/nginx, got:\n%s", got)
-		}
-	})
-
-	t.Run("success_updates_uci_and_reloads", func(t *testing.T) {
-		entry := config.LuciEntryConfig{
-			ListenIP:    "192.168.18.1",
-			HTTPEnabled: true,
-			HTTPPort:    8081,
-			LanOnly:     true,
-		}
-		initLanCalls := 0
-		reloadCalls := 0
-		opts := ApplyOptions{
-			BackupDir:    bakDir,
-			NginxUCIPath: uciPath,
-			ValidateCert: noopValidateCert,
-			RunInitLan:   func() error { initLanCalls++; return nil },
-			RunTest:      func(string) error { return nil },
-			RunReload:    func() error { reloadCalls++; return nil },
-		}
-		if err := ApplyLuciEntry(entry, []config.SiteConfig{site}, opts); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if initLanCalls != 1 || reloadCalls != 1 {
-			t.Errorf("expected initLan=1 reload=1, got %d/%d", initLanCalls, reloadCalls)
-		}
-		got, _ := os.ReadFile(uciPath)
-		if !strings.Contains(string(got), "192.168.18.1:8081 default_server") {
-			t.Errorf("expected updated UCI, got:\n%s", got)
+		})
+		assertValidationCode(t, err, CodeTestFailed)
+		if _, statErr := os.Stat(filepath.Join(emptyDir, ManagedConfName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected guardlab.conf removed on rollback, stat err=%v", statErr)
 		}
 	})
 }

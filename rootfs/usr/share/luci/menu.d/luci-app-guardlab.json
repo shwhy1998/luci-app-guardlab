@@ -9,5 +9,15 @@
 		"depends": {
 			"acl": [ "luci-app-guardlab" ]
 		}
+	},
+	"admin/services/guardlab/entry-proof": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.guardlab",
+			"function": "entry_proof"
+		},
+		"depends": {
+			"acl": [ "luci-app-guardlab" ]
+		}
 	}
 }

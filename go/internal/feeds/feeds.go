@@ -84,13 +84,34 @@ func CustomFeedID(rawURL string) string {
 	return "custom_" + hex.EncodeToString(sum[:4])
 }
 
+// SanitizeCustomDisplay formats a custom feed display label as "<host> (<custom_id>)",
+// dropping scheme, userinfo/credentials, path, query, and fragment.
+func SanitizeCustomDisplay(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	id := CustomFeedID(trimmed)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return id
+	}
+	host := strings.TrimSpace(u.Host)
+	if host == "" {
+		return id
+	}
+	return fmt.Sprintf("%s (%s)", host, id)
+}
+
 type SourceResult struct {
-	ID      string `json:"id"`
-	OK      bool   `json:"ok"`
-	Cached  bool   `json:"cached"`
-	V4Count int    `json:"v4_count"`
-	V6Count int    `json:"v6_count"`
-	Error   string `json:"error,omitempty"`
+	ID            string `json:"id"`
+	Kind          string `json:"kind,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Status        string `json:"status,omitempty"`
+	OK            bool   `json:"ok"`
+	Cached        bool   `json:"cached"`
+	V4Count       int    `json:"v4_count"`
+	V6Count       int    `json:"v6_count"`
+	LastAttemptAt string `json:"last_attempt_at,omitempty"`
+	LastSuccessAt string `json:"last_success_at,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 type SyncReport struct {
@@ -229,14 +250,27 @@ func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 }
 
 func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string, geoURLs func(string) (string, string)) SyncReport {
+	now := time.Now().Format("2006-01-02 15:04:05")
 	rep := SyncReport{
 		OK:   true,
-		Time: time.Now().Format("2006-01-02 15:04:05"),
+		Time: now,
 	}
 	builtins := BuiltinMap()
+	prev := LoadPreviousSyncReport(cacheDir)
+	prevSuccess := make(map[string]string, len(prev.Sources))
+	for _, s := range prev.Sources {
+		if s.ID != "" && s.LastSuccessAt != "" {
+			prevSuccess[s.ID] = s.LastSuccessAt
+		}
+	}
 
-	fetchOne := func(id, rawURL string) SourceResult {
-		res := SourceResult{ID: id}
+	fetchOne := func(id, kind, displayName, rawURL string) SourceResult {
+		res := SourceResult{
+			ID:            id,
+			Kind:          kind,
+			DisplayName:   displayName,
+			LastAttemptAt: now,
+		}
 		dst := CacheFile(cacheDir, id)
 		data, usedProxy, err := FetchWithFallback(ctx, rawURL, proxyAddr)
 		if err != nil && strings.HasPrefix(id, "custom_") {
@@ -254,6 +288,8 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 				err = werr
 			} else {
 				res.OK = true
+				res.Status = "ok"
+				res.LastSuccessAt = now
 				res.V4Count = v4
 				res.V6Count = v6
 				return res
@@ -265,11 +301,14 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 			v4, v6 := sourceCounts(id, cachedData)
 			if v4+v6 > 0 {
 				res.Cached = true
+				res.Status = "cached"
+				res.LastSuccessAt = prevSuccess[id]
 				res.V4Count = v4
 				res.V6Count = v6
 				return res
 			}
 		}
+		res.Status = "unavailable"
 		rep.OK = false
 		return res
 	}
@@ -279,23 +318,26 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		if !ok {
 			continue
 		}
-		rep.Sources = append(rep.Sources, fetchOne("feed_"+id, def.URL))
+		rep.Sources = append(rep.Sources, fetchOne("feed_"+id, "builtin", def.Name, def.URL))
 	}
 	for _, u := range customURLs {
 		u = strings.TrimSpace(u)
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 			continue
 		}
-		rep.Sources = append(rep.Sources, fetchOne(CustomFeedID(u), u))
+		rep.Sources = append(rep.Sources, fetchOne(CustomFeedID(u), "custom", SanitizeCustomDisplay(u), u))
 	}
 	if geoMode == "allow" || geoMode == "block" {
 		for _, cc := range countries {
+			cc = strings.TrimSpace(cc)
 			if len(cc) != 2 {
 				continue
 			}
-			v4u, v6u := geoURLs(cc)
-			rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+strings.ToLower(cc), v4u))
-			rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+strings.ToLower(cc), v6u))
+			low := strings.ToLower(cc)
+			upper := strings.ToUpper(cc)
+			v4u, v6u := geoURLs(low)
+			rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper), v4u))
+			rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper), v6u))
 		}
 	}
 
@@ -308,6 +350,20 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		rep.GeoV6Total = len(gv6)
 	}
 
+	return rep
+}
+
+// LoadPreviousSyncReport loads last_sync.json next to cacheDir, returning a zero
+// SyncReport if missing or corrupt.
+func LoadPreviousSyncReport(cacheDir string) SyncReport {
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(cacheDir), "last_sync.json"))
+	if err != nil {
+		return SyncReport{}
+	}
+	var rep SyncReport
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return SyncReport{}
+	}
 	return rep
 }
 
@@ -344,25 +400,43 @@ func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4
 	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }
 
-// LoadGeoIPForPolicy omits an incomplete allow set: using only the remaining
-// countries would block legitimate traffic from every missing country.
-func LoadGeoIPForPolicy(cacheDir string, countries []string, mode string) (v4 []netip.Prefix, v6 []netip.Prefix) {
-	return loadGeoIP(cacheDir, countries, mode == "allow")
+type GeoLoadResult struct {
+	V4                 []netip.Prefix `json:"v4"`
+	V6                 []netip.Prefix `json:"v6"`
+	V4Complete         bool           `json:"v4_complete"`
+	V6Complete         bool           `json:"v6_complete"`
+	MissingV4Countries []string       `json:"missing_v4_countries,omitempty"`
+	MissingV6Countries []string       `json:"missing_v6_countries,omitempty"`
 }
 
-func LoadMergedGeoIP(cacheDir string, countries []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
-	return loadGeoIP(cacheDir, countries, false)
-}
-
-func loadGeoIP(cacheDir string, countries []string, requireComplete bool) (v4 []netip.Prefix, v6 []netip.Prefix) {
+// LoadGeoIPDetailed loads cached per-country GeoIP prefixes and reports per-family
+// completeness. In "allow" mode, an incomplete IP family is cleared to nil to avoid
+// blocking legitimate traffic from missing countries; in "block" mode, all valid
+// cached prefixes are returned along with missing-country metadata.
+func LoadGeoIPDetailed(cacheDir string, countries []string, mode string) GeoLoadResult {
+	res := GeoLoadResult{
+		V4Complete: true,
+		V6Complete: true,
+	}
 	var raw4, raw6 []netip.Prefix
-	complete4, complete6 := true, true
+	seen := make(map[string]bool, len(countries))
 	for _, cc := range countries {
-		low := strings.ToLower(strings.TrimSpace(cc))
+		trimmed := strings.TrimSpace(cc)
+		low := strings.ToLower(trimmed)
 		if len(low) != 2 {
-			complete4, complete6 = false, false
+			res.V4Complete = false
+			res.V6Complete = false
+			if upper := strings.ToUpper(trimmed); upper != "" {
+				res.MissingV4Countries = append(res.MissingV4Countries, upper)
+				res.MissingV6Countries = append(res.MissingV6Countries, upper)
+			}
 			continue
 		}
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		upper := strings.ToUpper(low)
 		var a4, a6 []netip.Prefix
 		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v4_"+low)); err == nil {
 			a4, _, _ = cidr.ParseLines(bytes.NewReader(data), true)
@@ -370,16 +444,36 @@ func loadGeoIP(cacheDir string, countries []string, requireComplete bool) (v4 []
 		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v6_"+low)); err == nil {
 			_, a6, _ = cidr.ParseLines(bytes.NewReader(data), true)
 		}
-		complete4 = complete4 && len(a4) > 0
-		complete6 = complete6 && len(a6) > 0
-		raw4 = append(raw4, a4...)
-		raw6 = append(raw6, a6...)
+		if len(a4) == 0 {
+			res.V4Complete = false
+			res.MissingV4Countries = append(res.MissingV4Countries, upper)
+		} else {
+			raw4 = append(raw4, a4...)
+		}
+		if len(a6) == 0 {
+			res.V6Complete = false
+			res.MissingV6Countries = append(res.MissingV6Countries, upper)
+		} else {
+			raw6 = append(raw6, a6...)
+		}
 	}
-	if requireComplete && !complete4 {
-		raw4 = nil
+	if mode != "allow" || res.V4Complete {
+		res.V4 = cidr.MergeV4(raw4)
 	}
-	if requireComplete && !complete6 {
-		raw6 = nil
+	if mode != "allow" || res.V6Complete {
+		res.V6 = cidr.MergeV6(raw6)
 	}
-	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
+	return res
+}
+
+// LoadGeoIPForPolicy omits an incomplete allow set: using only the remaining
+// countries would block legitimate traffic from every missing country.
+func LoadGeoIPForPolicy(cacheDir string, countries []string, mode string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	res := LoadGeoIPDetailed(cacheDir, countries, mode)
+	return res.V4, res.V6
+}
+
+func LoadMergedGeoIP(cacheDir string, countries []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	res := LoadGeoIPDetailed(cacheDir, countries, "block")
+	return res.V4, res.V6
 }

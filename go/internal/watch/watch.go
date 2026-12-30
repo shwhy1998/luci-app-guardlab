@@ -31,69 +31,100 @@ const (
 	EventRingCap     = 500
 	BanRingCap       = 200
 	MaxDatagramBytes = 4096
+	BanQueueCap      = 256
 
-	maxURILen             = 160
-	maxHostLen            = 128
-	maxMethodLen          = 16
-	maxLimitLen           = 32
-	maxTimeLen            = 64
-	maxIPCLineBytes       = 4096
-	maxConcurrentIPC      = 16
-	ipcIOTimeout          = 5 * time.Second
-	gcInterval            = 30 * time.Second
-	defaultBanTimeoutSec  = 3600
-	defaultNginxSockPath  = "/var/run/guardlab/nginx.sock"
-	defaultWatchSockPath  = "/var/run/guardlab/watch.sock"
+	FallbackSite = "__fallback__"
+
+	maxURICatLen         = 64
+	maxSiteLen           = 64
+	maxHostLen           = 128
+	maxMethodLen         = 16
+	maxLimitLen          = 32
+	maxTimeLen           = 64
+	maxIPCLineBytes      = 4096
+	maxConcurrentIPC     = 16
+	ipcIOTimeout         = 5 * time.Second
+	gcInterval           = 30 * time.Second
+	defaultBanTimeoutSec = 3600
+	defaultNginxSockPath = "/var/run/guardlab/nginx.sock"
+	defaultWatchSockPath = "/var/run/guardlab/watch.sock"
 )
+
+// RuntimeSnapshot captures an immutable point-in-time linkage policy and network state.
+// It is built only on Engine startup and ReloadSnapshot/reload IPC, never per event.
+type RuntimeSnapshot struct {
+	ConfiguredMode   string
+	EffectiveMode    string
+	DegradedReason   string
+	FirewallActive   bool
+	WanVerified      bool
+	SiteModes        map[string]string
+	SiteProbeEnabled map[string]bool
+	AllowPrefixes    []netip.Prefix
+	WanPrefixes      []netip.Prefix
+	WanIPStrings     []string
+
+	cfg           config.Config
+	burstStatuses map[int]bool
+	wanAddrs      []netip.Addr
+}
 
 // SecEvent represents a sanitized security access log event received from Nginx.
 type SecEvent struct {
 	Time   string `json:"time"`
 	IP     string `json:"ip"`
+	Site   string `json:"site,omitempty"`
 	Host   string `json:"host"`
 	Port   int    `json:"port"`
 	Status int    `json:"status"`
 	Method string `json:"method"`
-	URI    string `json:"uri"`
+	URICat string `json:"uri_cat,omitempty"`
 	Probe  int    `json:"probe"`
 	Limit  string `json:"limit"`
 	Action string `json:"action,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
-// BanRecord captures a triggered linkage ban or monitor-only detection record.
+// BanRecord captures a linkage ban execution, monitor detection, failure, or unban record.
 type BanRecord struct {
-	IP          string `json:"ip"`
-	Host        string `json:"host"`
-	Port        int    `json:"port"`
-	Reason      string `json:"reason"`
-	Time        string `json:"time"`
-	ExpiresAt   int64  `json:"expires_at"`
-	MonitorOnly bool   `json:"monitor_only"`
+	IP        string `json:"ip"`
+	Site      string `json:"site,omitempty"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	Reason    string `json:"reason"`
+	Time      string `json:"time"`
+	ExpiresAt int64  `json:"expires_at"`
+	Outcome   string `json:"outcome"`
 }
 
-// Stats exposes runtime counters and health state for the watch engine.
+// Stats exposes runtime counters, effective mode, and health state for the watch engine.
 type Stats struct {
-	Running      bool     `json:"running"`
-	MonitorOnly  bool     `json:"monitor_only"`
-	Received     int64    `json:"received"`
-	DroppedParse int64    `json:"dropped_parse"`
-	Exempted     int64    `json:"exempted"`
-	Triggered    int64    `json:"triggered"`
-	MonitorBans  int64    `json:"monitor_bans"`
-	TrackedIPs   int      `json:"tracked_ips"`
-	WanIPs       []string `json:"wan_ips"`
+	Running        bool     `json:"running"`
+	StartedAt      string   `json:"started_at"`
+	ConfiguredMode string   `json:"configured_mode"`
+	EffectiveMode  string   `json:"effective_mode"`
+	DegradedReason string   `json:"degraded_reason"`
+	Received       int64    `json:"received"`
+	DroppedParse   int64    `json:"dropped_parse"`
+	DroppedQueue   int64    `json:"dropped_queue"`
+	Exempted       int64    `json:"exempted"`
+	Triggered      int64    `json:"triggered"`
+	MonitorBans    int64    `json:"monitor_bans"`
+	BanErrors      int64    `json:"ban_errors"`
+	TrackedIPs     int      `json:"tracked_ips"`
+	WanIPs         []string `json:"wan_ips"`
+	WanVerified    bool     `json:"wan_verified"`
 }
 
 // Options configures socket paths, clock, and external hooks for Engine.
 type Options struct {
-	UCIPath         string
-	NginxSockPath   string
-	WatchSockPath   string
-	BanFunc         func(ip string, timeoutSec int) error
-	LoadWanIPs      func() []netip.Addr
-	FirewallEnabled func() bool
-	Now             func() time.Time
+	UCIPath       string
+	NginxSockPath string
+	WatchSockPath string
+	BanFunc       func(ip string, timeoutSec int) error
+	LoadState     func() (fwActive bool, wanIPs []netip.Addr, wanVerified bool)
+	LoadWanIPs    func() []netip.Addr
+	Now           func() time.Time
 }
 
 type flexPort int
@@ -135,17 +166,19 @@ func (p *flexPort) UnmarshalJSON(data []byte) error {
 type rawSyslogEvent struct {
 	Time   string   `json:"time"`
 	IP     string   `json:"ip"`
+	Site   string   `json:"site"`
 	Host   string   `json:"host"`
 	Port   flexPort `json:"port"`
 	Status int      `json:"status"`
 	Method string   `json:"method"`
-	URI    string   `json:"uri"`
+	URICat string   `json:"uri_cat"`
 	Probe  int      `json:"probe"`
 	Limit  string   `json:"limit"`
 }
 
 // ParseSyslogJSON strips an optional RFC3164/RFC5424 prefix up to the first '{',
 // validates datagram length and IP address (unmapping IPv4-mapped IPv6),
+// extracts sanitized site and uri_cat (never storing raw uri/query strings),
 // strips control characters, and truncates variable-length fields.
 func ParseSyslogJSON(raw []byte) (SecEvent, bool) {
 	if len(raw) == 0 || len(raw) > MaxDatagramBytes {
@@ -167,11 +200,12 @@ func ParseSyslogJSON(raw []byte) (SecEvent, bool) {
 	return SecEvent{
 		Time:   sanitizeString(parsed.Time, maxTimeLen),
 		IP:     addr.String(),
+		Site:   sanitizeString(strings.TrimSpace(parsed.Site), maxSiteLen),
 		Host:   sanitizeString(parsed.Host, maxHostLen),
 		Port:   int(parsed.Port),
 		Status: parsed.Status,
 		Method: sanitizeString(parsed.Method, maxMethodLen),
-		URI:    sanitizeString(parsed.URI, maxURILen),
+		URICat: sanitizeURICat(parsed.URICat),
 		Probe:  parsed.Probe,
 		Limit:  sanitizeString(parsed.Limit, maxLimitLen),
 	}, true
@@ -186,6 +220,13 @@ func parseNormalizedIP(s string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true
+}
+
+func sanitizeURICat(s string) string {
+	if idx := strings.IndexByte(s, '?'); idx >= 0 {
+		s = s[:idx]
+	}
+	return sanitizeString(s, maxURICatLen)
 }
 
 func sanitizeString(s string, maxLen int) string {
@@ -205,6 +246,31 @@ func sanitizeString(s string, maxLen int) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+func isSafeRuleID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func probeReason(uriCat string) string {
+	if strings.HasPrefix(uriCat, "probe:") {
+		rule := uriCat[len("probe:"):]
+		if isSafeRuleID(rule) {
+			return "probe:" + rule
+		}
+	}
+	return "probe"
 }
 
 type ringBuf[T any] struct {
@@ -244,15 +310,38 @@ func (r *ringBuf[T]) snapshot(limit int) []T {
 }
 
 type ipState struct {
-	ip        string
-	lastSeen  time.Time
-	banUntil  int64
-	banGen    uint64
-	probeHits []time.Time
-	burstHits []time.Time
+	ip string
+
+	lastSeen time.Time
+
+	activeProbeHits []time.Time
+	activeBurstHits []time.Time
+	activeBanUntil  int64
+	activeGen       uint64
+
+	monitorProbeHits     []time.Time
+	monitorBurstHits     []time.Time
+	monitorCooldownUntil int64
 }
 
-// Engine tracks sliding-window probe/burst violations and manages IPC queries.
+type banIntent struct {
+	ip         string
+	site       string
+	host       string
+	port       int
+	status     int
+	method     string
+	uriCat     string
+	probe      int
+	limit      string
+	reason     string
+	eventTime  string
+	timeoutSec int
+	expiresAt  int64
+	gen        uint64
+}
+
+// Engine tracks separate monitor/active sliding windows and executes active bans asynchronously.
 type Engine struct {
 	opts    Options
 	now     func() time.Time
@@ -262,27 +351,33 @@ type Engine struct {
 	ipcConns map[net.Conn]struct{}
 	ipcDone  bool
 
-	mu            sync.Mutex
-	cfg           config.Config
-	burstStatuses map[int]bool
-	allowPrefixes []netip.Prefix
-	wanAddrs      []netip.Addr
-	wanPrefixes   []netip.Prefix
-	wanIPStrings  []string
+	banWake chan struct{}
+
+	mu        sync.Mutex
+	startedAt string
+	snap      *RuntimeSnapshot
 
 	trackers map[string]*list.Element
 	order    *list.List
 	events   ringBuf[SecEvent]
 	bans     ringBuf[BanRecord]
 
+	banQueue    *list.List
+	banQueueIdx map[string]*list.Element
+	banInFlight int
+	banDone     chan struct{}
+
 	received     int64
 	droppedParse int64
+	droppedQueue int64
 	exempted     int64
 	triggered    int64
 	monitorBans  int64
+	banErrors    int64
 }
 
-// NewEngine constructs a watch Engine initialized with cfg and optional WAN IPs.
+// NewEngine constructs a watch Engine initialized with an immutable RuntimeSnapshot.
+// Options.LoadState (or fallback Options.LoadWanIPs) is called once at startup and on reload only.
 func NewEngine(cfg config.Config, opts Options) *Engine {
 	if opts.NginxSockPath == "" {
 		opts.NginxSockPath = defaultNginxSockPath
@@ -294,48 +389,170 @@ func NewEngine(cfg config.Config, opts Options) *Engine {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+
+	fwActive := true
+	wanVerified := true
 	var wanIPs []netip.Addr
-	if opts.LoadWanIPs != nil {
+	if opts.LoadState != nil {
+		fwActive, wanIPs, wanVerified = opts.LoadState()
+	} else if opts.LoadWanIPs != nil {
 		wanIPs = opts.LoadWanIPs()
 	}
+
 	e := &Engine{
-		opts:     opts,
-		now:      nowFn,
-		ipcConns: make(map[net.Conn]struct{}),
-		trackers: make(map[string]*list.Element),
-		order:    list.New(),
-		events:   newRingBuf[SecEvent](EventRingCap),
-		bans:     newRingBuf[BanRecord](BanRingCap),
+		opts:        opts,
+		now:         nowFn,
+		ipcConns:    make(map[net.Conn]struct{}),
+		banWake:     make(chan struct{}, 1),
+		startedAt:   nowFn().UTC().Format(time.RFC3339),
+		trackers:    make(map[string]*list.Element),
+		order:       list.New(),
+		events:      newRingBuf[SecEvent](EventRingCap),
+		bans:        newRingBuf[BanRecord](BanRingCap),
+		banQueue:    list.New(),
+		banQueueIdx: make(map[string]*list.Element),
 	}
-	e.ReloadConfig(cfg, wanIPs)
+	e.ReloadSnapshot(cfg, wanIPs, wanVerified, fwActive)
 	return e
 }
 
-// ReloadConfig atomically replaces linkage thresholds, allowlist CIDRs, and dynamic WAN IPs.
-func (e *Engine) ReloadConfig(cfg config.Config, wanIPs []netip.Addr) {
+// ReloadSnapshot atomically swaps the Engine's immutable RuntimeSnapshot.
+func (e *Engine) ReloadSnapshot(cfg config.Config, wanIPs []netip.Addr, wanVerified bool, fwActive bool) {
+	next := buildSnapshot(cfg, wanIPs, wanVerified, fwActive)
+	e.mu.Lock()
+	e.snap = next
+	e.mu.Unlock()
+}
+
+// Snapshot returns a cloned copy of the current RuntimeSnapshot.
+func (e *Engine) Snapshot() RuntimeSnapshot {
+	e.mu.Lock()
+	s := e.snap
+	e.mu.Unlock()
+	return cloneSnapshotView(s)
+}
+
+func cloneSnapshotView(s *RuntimeSnapshot) RuntimeSnapshot {
+	if s == nil {
+		return RuntimeSnapshot{}
+	}
+	siteModes := make(map[string]string, len(s.SiteModes))
+	for k, v := range s.SiteModes {
+		siteModes[k] = v
+	}
+	siteProbes := make(map[string]bool, len(s.SiteProbeEnabled))
+	for k, v := range s.SiteProbeEnabled {
+		siteProbes[k] = v
+	}
+	return RuntimeSnapshot{
+		ConfiguredMode:   s.ConfiguredMode,
+		EffectiveMode:    s.EffectiveMode,
+		DegradedReason:   s.DegradedReason,
+		FirewallActive:   s.FirewallActive,
+		WanVerified:      s.WanVerified,
+		SiteModes:        siteModes,
+		SiteProbeEnabled: siteProbes,
+		AllowPrefixes:    append([]netip.Prefix(nil), s.AllowPrefixes...),
+		WanPrefixes:      append([]netip.Prefix(nil), s.WanPrefixes...),
+		WanIPStrings:     append([]string(nil), s.WanIPStrings...),
+	}
+}
+
+func normalizeGlobalMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "active":
+		return "active"
+	case "monitor":
+		return "monitor"
+	case "off":
+		return "off"
+	default:
+		return "off"
+	}
+}
+
+func normalizeSiteMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "inherit":
+		return "inherit"
+	case "monitor":
+		return "monitor"
+	case "off":
+		return "off"
+	default:
+		return "off"
+	}
+}
+
+func buildSnapshot(cfg config.Config, wanIPs []netip.Addr, wanVerified bool, fwActive bool) *RuntimeSnapshot {
 	cfgCopy := cloneConfig(cfg)
+	configured := normalizeGlobalMode(cfgCopy.Linkage.Mode)
+	effective := configured
+	degradedReason := ""
+	if configured == "active" && !fwActive {
+		effective = "monitor"
+		degradedReason = "firewall_inactive"
+	} else if configured == "active" && !wanVerified {
+		effective = "monitor"
+		degradedReason = "wan_unverified"
+	}
+
 	burstMap := make(map[int]bool, len(cfgCopy.Linkage.BurstStatuses))
 	for _, st := range cfgCopy.Linkage.BurstStatuses {
 		burstMap[st] = true
 	}
+	siteModes := make(map[string]string, len(cfgCopy.Sites))
+	siteProbes := make(map[string]bool, len(cfgCopy.Sites))
+	for _, s := range cfgCopy.Sites {
+		id := strings.TrimSpace(s.ID)
+		if id == "" {
+			continue
+		}
+		siteModes[id] = normalizeSiteMode(s.LinkageMode)
+		siteProbes[id] = s.ProbeBlock
+	}
+
 	allowPrefixes := compileAllowPrefixes(cfgCopy.Allowlist)
 	addrs, prefixes, names := compileWanIPs(wanIPs)
 
-	e.mu.Lock()
-	e.cfg = cfgCopy
-	e.burstStatuses = burstMap
-	e.allowPrefixes = allowPrefixes
-	e.wanAddrs = addrs
-	e.wanPrefixes = prefixes
-	e.wanIPStrings = names
-	e.mu.Unlock()
+	return &RuntimeSnapshot{
+		ConfiguredMode:   configured,
+		EffectiveMode:    effective,
+		DegradedReason:   degradedReason,
+		FirewallActive:   fwActive,
+		WanVerified:      wanVerified,
+		SiteModes:        siteModes,
+		SiteProbeEnabled: siteProbes,
+		AllowPrefixes:    allowPrefixes,
+		WanPrefixes:      prefixes,
+		WanIPStrings:     names,
+		cfg:              cfgCopy,
+		burstStatuses:    burstMap,
+		wanAddrs:         addrs,
+	}
 }
 
 func cloneConfig(cfg config.Config) config.Config {
 	out := cfg
+	out.WanIfaces = append([]string(nil), cfg.WanIfaces...)
+	out.Feeds = append([]string(nil), cfg.Feeds...)
+	out.CustomFeeds = append([]string(nil), cfg.CustomFeeds...)
+	out.GeoIPCountries = append([]string(nil), cfg.GeoIPCountries...)
+	out.ExemptPorts = append([]string(nil), cfg.ExemptPorts...)
 	out.Allowlist = append([]string(nil), cfg.Allowlist...)
+	out.Blocklist = append([]string(nil), cfg.Blocklist...)
 	out.Linkage.ExtraProbePaths = append([]string(nil), cfg.Linkage.ExtraProbePaths...)
 	out.Linkage.BurstStatuses = append([]int(nil), cfg.Linkage.BurstStatuses...)
+	if len(cfg.Sites) > 0 {
+		out.Sites = make([]config.SiteConfig, len(cfg.Sites))
+		for i, s := range cfg.Sites {
+			sc := s
+			sc.Domains = append([]string(nil), s.Domains...)
+			sc.AllowCIDRs = append([]string(nil), s.AllowCIDRs...)
+			sc.DenyCIDRs = append([]string(nil), s.DenyCIDRs...)
+			out.Sites[i] = sc
+		}
+	}
 	return out
 }
 
@@ -385,16 +602,16 @@ func isStaticExempt(addr netip.Addr) bool {
 		addr.IsUnspecified()
 }
 
-func (e *Engine) isExemptLocked(addr netip.Addr) bool {
+func isExemptWithSnap(addr netip.Addr, snap *RuntimeSnapshot) bool {
 	if isStaticExempt(addr) {
 		return true
 	}
-	for _, p := range e.wanPrefixes {
+	for _, p := range snap.WanPrefixes {
 		if p.Contains(addr) {
 			return true
 		}
 	}
-	for _, p := range e.allowPrefixes {
+	for _, p := range snap.AllowPrefixes {
 		if p.Contains(addr) {
 			return true
 		}
@@ -402,11 +619,35 @@ func (e *Engine) isExemptLocked(addr netip.Addr) bool {
 	return false
 }
 
-func (e *Engine) isMonitorOnly() bool {
-	if e.opts.FirewallEnabled == nil {
-		return false
+// resolveEventPolicy computes the per-event effective mode and probe eligibility strictly from ev.Site.
+// specialAction is non-empty when the event must be logged and ignored without tracking ("unknown_site", "site_off").
+func resolveEventPolicy(site string, snap *RuntimeSnapshot) (eventMode string, allowProbe bool, isFallback bool, specialAction string) {
+	if site == FallbackSite {
+		return snap.EffectiveMode, false, true, ""
 	}
-	return !e.opts.FirewallEnabled()
+	if site == "" {
+		return "off", false, false, "unknown_site"
+	}
+	siteMode, ok := snap.SiteModes[site]
+	if !ok {
+		return "off", false, false, "unknown_site"
+	}
+	switch siteMode {
+	case "off":
+		return "off", false, false, "site_off"
+	case "monitor":
+		if snap.EffectiveMode == "off" {
+			return "off", false, false, ""
+		}
+		return "monitor", snap.SiteProbeEnabled[site], false, ""
+	case "inherit":
+		if snap.EffectiveMode == "off" {
+			return "off", false, false, ""
+		}
+		return snap.EffectiveMode, snap.SiteProbeEnabled[site], false, ""
+	default:
+		return "off", false, false, "site_off"
+	}
 }
 
 func (e *Engine) getOrCreateTrackerLocked(ip string, now time.Time) *ipState {
@@ -444,13 +685,38 @@ func pruneHits(hits []time.Time, cutoff time.Time) []time.Time {
 	return append(hits[:0], hits[i:]...)
 }
 
-// ProcessEvent evaluates a single security event against exemptions and sliding windows.
-// Returns (true, reason) when an active ban succeeds, or (false, reason) in monitor-only mode.
-func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
-	monitorOnly := e.isMonitorOnly()
+func (e *Engine) removeBanQueueLocked(ip string) bool {
+	elem, ok := e.banQueueIdx[ip]
+	if !ok {
+		return false
+	}
+	e.banQueue.Remove(elem)
+	delete(e.banQueueIdx, ip)
+	return true
+}
 
+func (e *Engine) notifyBanDoneLocked() {
+	if e.banQueue.Len() == 0 && e.banInFlight == 0 && e.banDone != nil {
+		close(e.banDone)
+		e.banDone = nil
+	}
+}
+
+func (e *Engine) ensureBanDoneChLocked() chan struct{} {
+	if e.banDone == nil {
+		e.banDone = make(chan struct{})
+	}
+	return e.banDone
+}
+
+// ProcessEvent evaluates a single security event against the immutable RuntimeSnapshot and
+// isolated monitor/active sliding windows. It never reads UCI or blocks on BanFunc.
+// Active bans are enqueued into the bounded deduplicated queue for Run or DrainBanQueue to execute.
+// Returns (false, reason) when a monitor record is recorded or an active ban intent is queued/coalesced.
+func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 	e.mu.Lock()
 	now := e.now()
+	snap := e.snap
 	e.received++
 
 	addr, ok := parseNormalizedIP(strings.TrimSpace(ev.IP))
@@ -460,16 +726,17 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		return false, ""
 	}
 	ev.IP = addr.String()
+	ev.Site = sanitizeString(strings.TrimSpace(ev.Site), maxSiteLen)
 	ev.Host = sanitizeString(ev.Host, maxHostLen)
 	ev.Method = sanitizeString(ev.Method, maxMethodLen)
-	ev.URI = sanitizeString(ev.URI, maxURILen)
+	ev.URICat = sanitizeURICat(ev.URICat)
 	ev.Limit = sanitizeString(ev.Limit, maxLimitLen)
 	ev.Time = sanitizeString(ev.Time, maxTimeLen)
 	if ev.Time == "" {
 		ev.Time = now.UTC().Format(time.RFC3339)
 	}
 
-	if e.isExemptLocked(addr) {
+	if isExemptWithSnap(addr, snap) {
 		e.exempted++
 		ev.Action = "exempt"
 		ev.Reason = "exempt"
@@ -478,62 +745,129 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		return false, ""
 	}
 
-	l := e.cfg.Linkage
-	if !l.Enabled {
+	eventMode, allowProbe, isFallback, specialAction := resolveEventPolicy(ev.Site, snap)
+	if specialAction != "" {
+		ev.Action = specialAction
+		ev.Reason = specialAction
+		e.events.push(ev)
+		e.mu.Unlock()
+		return false, ""
+	}
+	if eventMode == "off" {
+		if isFallback {
+			ev.Action = "fallback"
+		}
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
 	}
 
-	probeEligible := l.ProbeEnabled && l.ProbeThreshold > 0 && l.ProbeWindow > 0 && ev.Probe > 0
-	burstEligible := l.BurstEnabled && l.BurstThreshold > 0 && l.BurstWindow > 0 && e.burstStatuses[ev.Status]
+	l := snap.cfg.Linkage
+	probeEligible := allowProbe && l.ProbeEnabled && l.ProbeThreshold > 0 && l.ProbeWindow > 0 && ev.Probe > 0
+	burstEligible := l.BurstEnabled && l.BurstThreshold > 0 && l.BurstWindow > 0 && snap.burstStatuses[ev.Status]
 
+	nowUnix := now.Unix()
 	if elem, exists := e.trackers[ev.IP]; exists {
 		st := elem.Value.(*ipState)
-		if st.banUntil > 0 && now.Unix() < st.banUntil {
+		if eventMode == "monitor" && st.monitorCooldownUntil > 0 && nowUnix < st.monitorCooldownUntil {
 			ev.Action = "cooldown"
 			e.events.push(ev)
 			e.mu.Unlock()
 			return false, ""
 		}
-		if !probeEligible && !burstEligible {
+		if eventMode == "active" && st.activeBanUntil > 0 && nowUnix < st.activeBanUntil {
+			ev.Action = "cooldown"
 			e.events.push(ev)
 			e.mu.Unlock()
 			return false, ""
 		}
-	} else if !probeEligible && !burstEligible {
+	}
+
+	if !probeEligible && !burstEligible {
+		if isFallback {
+			ev.Action = "fallback"
+		}
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
 	}
 
 	st := e.getOrCreateTrackerLocked(ev.IP, now)
-	st.banUntil = 0
-
 	var timeoutSec int
+
+	if eventMode == "monitor" {
+		st.monitorCooldownUntil = 0
+		if probeEligible {
+			cutoff := now.Add(-time.Duration(l.ProbeWindow) * time.Second)
+			st.monitorProbeHits = append(pruneHits(st.monitorProbeHits, cutoff), now)
+			if len(st.monitorProbeHits) >= l.ProbeThreshold {
+				reason = probeReason(ev.URICat)
+				timeoutSec = l.ProbeBanSec
+			}
+		}
+		if reason == "" && burstEligible {
+			cutoff := now.Add(-time.Duration(l.BurstWindow) * time.Second)
+			st.monitorBurstHits = append(pruneHits(st.monitorBurstHits, cutoff), now)
+			if len(st.monitorBurstHits) >= l.BurstThreshold {
+				reason = fmt.Sprintf("burst:%d", ev.Status)
+				timeoutSec = l.BurstBanSec
+			}
+		}
+		if reason == "" {
+			if isFallback {
+				ev.Action = "fallback"
+			}
+			e.events.push(ev)
+			e.mu.Unlock()
+			return false, ""
+		}
+		if timeoutSec <= 0 {
+			timeoutSec = defaultBanTimeoutSec
+		}
+		expiresAt := nowUnix + int64(timeoutSec)
+		st.monitorCooldownUntil = expiresAt
+		st.monitorProbeHits = nil
+		st.monitorBurstHits = nil
+		ev.Action = "monitor_ban"
+		ev.Reason = reason
+		e.monitorBans++
+		e.bans.push(BanRecord{
+			IP:        ev.IP,
+			Site:      ev.Site,
+			Host:      ev.Host,
+			Port:      ev.Port,
+			Reason:    reason,
+			Time:      ev.Time,
+			ExpiresAt: expiresAt,
+			Outcome:   "monitor",
+		})
+		e.events.push(ev)
+		e.mu.Unlock()
+		return false, reason
+	}
+
+	// Active window path (strictly isolated from monitor window).
+	st.activeBanUntil = 0
 	if probeEligible {
 		cutoff := now.Add(-time.Duration(l.ProbeWindow) * time.Second)
-		st.probeHits = append(pruneHits(st.probeHits, cutoff), now)
-		if len(st.probeHits) >= l.ProbeThreshold {
-			if ev.URI != "" {
-				reason = "probe:" + ev.URI
-			} else {
-				reason = "probe"
-			}
+		st.activeProbeHits = append(pruneHits(st.activeProbeHits, cutoff), now)
+		if len(st.activeProbeHits) >= l.ProbeThreshold {
+			reason = probeReason(ev.URICat)
 			timeoutSec = l.ProbeBanSec
 		}
 	}
-
 	if reason == "" && burstEligible {
 		cutoff := now.Add(-time.Duration(l.BurstWindow) * time.Second)
-		st.burstHits = append(pruneHits(st.burstHits, cutoff), now)
-		if len(st.burstHits) >= l.BurstThreshold {
+		st.activeBurstHits = append(pruneHits(st.activeBurstHits, cutoff), now)
+		if len(st.activeBurstHits) >= l.BurstThreshold {
 			reason = fmt.Sprintf("burst:%d", ev.Status)
 			timeoutSec = l.BurstBanSec
 		}
 	}
-
 	if reason == "" {
+		if isFallback {
+			ev.Action = "fallback"
+		}
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
@@ -542,82 +876,238 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 	if timeoutSec <= 0 {
 		timeoutSec = defaultBanTimeoutSec
 	}
-	expiresAt := now.Unix() + int64(timeoutSec)
-	st.banGen++
-	myGen := st.banGen
-	st.banUntil = expiresAt
+	expiresAt := nowUnix + int64(timeoutSec)
 
-	rec := BanRecord{
-		IP:          ev.IP,
-		Host:        ev.Host,
-		Port:        ev.Port,
-		Reason:      reason,
-		Time:        ev.Time,
-		ExpiresAt:   expiresAt,
-		MonitorOnly: monitorOnly,
-	}
-	ev.Reason = reason
-
-	if monitorOnly {
-		st.probeHits = nil
-		st.burstHits = nil
-		ev.Action = "monitor_ban"
-		e.monitorBans++
-		e.bans.push(rec)
-		e.events.push(ev)
+	// Deduplicate if an intent for this normalized IP is already queued.
+	if qElem, queued := e.banQueueIdx[ev.IP]; queued {
+		existing := qElem.Value.(*banIntent)
+		if timeoutSec > existing.timeoutSec {
+			existing.timeoutSec = timeoutSec
+		}
+		if expiresAt > existing.expiresAt {
+			existing.expiresAt = expiresAt
+		}
+		st.activeBanUntil = existing.expiresAt
+		st.activeProbeHits = nil
+		st.activeBurstHits = nil
 		e.mu.Unlock()
 		return false, reason
 	}
 
-	banFn := e.opts.BanFunc
-	if banFn == nil {
-		st.probeHits = nil
-		st.burstHits = nil
-		ev.Action = "ban"
-		e.triggered++
-		e.bans.push(rec)
-		e.events.push(ev)
-		e.mu.Unlock()
-		return true, reason
-	}
-
-	savedProbeHits := append([]time.Time(nil), st.probeHits...)
-	savedBurstHits := append([]time.Time(nil), st.burstHits...)
-	st.probeHits = nil
-	st.burstHits = nil
-
-	e.mu.Unlock()
-	err := banFn(ev.IP, timeoutSec)
-	e.mu.Lock()
-	if err != nil {
-		if elem, exists := e.trackers[ev.IP]; exists {
-			cur := elem.Value.(*ipState)
-			if cur.banGen == myGen {
-				cur.banUntil = 0
-				cur.probeHits = savedProbeHits
-				cur.burstHits = savedBurstHits
-			}
-		}
-		ev.Action = "ban_error"
+	if e.banQueue.Len() >= BanQueueCap {
+		e.droppedQueue++
+		ev.Action = "queue_full"
+		ev.Reason = reason
 		e.events.push(ev)
 		e.mu.Unlock()
 		return false, ""
 	}
-	if elem, exists := e.trackers[ev.IP]; exists && elem.Value.(*ipState).banGen != myGen {
-		ev.Action = "ban_cleared"
-		e.events.push(ev)
-		e.mu.Unlock()
-		return false, ""
+
+	st.activeGen++
+	intent := &banIntent{
+		ip:         ev.IP,
+		site:       ev.Site,
+		host:       ev.Host,
+		port:       ev.Port,
+		status:     ev.Status,
+		method:     ev.Method,
+		uriCat:     ev.URICat,
+		probe:      ev.Probe,
+		limit:      ev.Limit,
+		reason:     reason,
+		eventTime:  ev.Time,
+		timeoutSec: timeoutSec,
+		expiresAt:  expiresAt,
+		gen:        st.activeGen,
 	}
-	ev.Action = "ban"
-	e.triggered++
-	e.bans.push(rec)
-	e.events.push(ev)
+	st.activeBanUntil = expiresAt
+	st.activeProbeHits = nil
+	st.activeBurstHits = nil
+	e.banQueueIdx[ev.IP] = e.banQueue.PushBack(intent)
 	e.mu.Unlock()
-	return true, reason
+
+	select {
+	case e.banWake <- struct{}{}:
+	default:
+	}
+	return false, reason
 }
 
-// ClearBan removes the active cooldown and hit windows for ip so future violations can re-ban.
+// executeOneBan pops and processes at most one queued active ban intent.
+// Returns true if an intent was popped and handled.
+func (e *Engine) executeOneBan() bool {
+	e.mu.Lock()
+	front := e.banQueue.Front()
+	if front == nil {
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+		return false
+	}
+	e.banQueue.Remove(front)
+	intent := front.Value.(*banIntent)
+	delete(e.banQueueIdx, intent.ip)
+
+	elem, exists := e.trackers[intent.ip]
+	if !exists {
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+		return true
+	}
+	st := elem.Value.(*ipState)
+	if st.activeGen != intent.gen {
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+		return true
+	}
+
+	snap := e.snap
+	addr, ok := parseNormalizedIP(intent.ip)
+	if !ok {
+		st.activeBanUntil = 0
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+		return true
+	}
+
+	eventMode, _, _, _ := resolveEventPolicy(intent.site, snap)
+	if isExemptWithSnap(addr, snap) || eventMode != "active" {
+		st.activeBanUntil = 0
+		e.events.push(SecEvent{
+			Time:   intent.eventTime,
+			IP:     intent.ip,
+			Site:   intent.site,
+			Host:   intent.host,
+			Port:   intent.port,
+			Status: intent.status,
+			Method: intent.method,
+			URICat: intent.uriCat,
+			Probe:  intent.probe,
+			Limit:  intent.limit,
+			Action: "ban_skipped",
+			Reason: intent.reason,
+		})
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+		return true
+	}
+
+	banFn := e.opts.BanFunc
+	e.banInFlight++
+	e.mu.Unlock()
+
+	var err error
+	if banFn != nil {
+		err = banFn(intent.ip, intent.timeoutSec)
+	}
+
+	e.mu.Lock()
+	defer func() {
+		e.banInFlight--
+		e.notifyBanDoneLocked()
+		e.mu.Unlock()
+	}()
+
+	ev := SecEvent{
+		Time:   intent.eventTime,
+		IP:     intent.ip,
+		Site:   intent.site,
+		Host:   intent.host,
+		Port:   intent.port,
+		Status: intent.status,
+		Method: intent.method,
+		URICat: intent.uriCat,
+		Probe:  intent.probe,
+		Limit:  intent.limit,
+		Reason: intent.reason,
+	}
+
+	curElem, curExists := e.trackers[intent.ip]
+	if !curExists || curElem.Value.(*ipState).activeGen != intent.gen {
+		ev.Action = "ban_cleared"
+		e.events.push(ev)
+		return true
+	}
+	cur := curElem.Value.(*ipState)
+
+	if err != nil {
+		cur.activeBanUntil = 0
+		e.banErrors++
+		ev.Action = "ban_error"
+		e.bans.push(BanRecord{
+			IP:        intent.ip,
+			Site:      intent.site,
+			Host:      intent.host,
+			Port:      intent.port,
+			Reason:    intent.reason,
+			Time:      intent.eventTime,
+			ExpiresAt: 0,
+			Outcome:   "failed",
+		})
+		e.events.push(ev)
+		return true
+	}
+
+	e.triggered++
+	ev.Action = "ban"
+	e.bans.push(BanRecord{
+		IP:        intent.ip,
+		Site:      intent.site,
+		Host:      intent.host,
+		Port:      intent.port,
+		Reason:    intent.reason,
+		Time:      intent.eventTime,
+		ExpiresAt: intent.expiresAt,
+		Outcome:   "banned",
+	})
+	e.events.push(ev)
+	return true
+}
+
+// DrainBanQueue synchronously drains all queued active ban intents and waits for any
+// in-flight ban worker execution to finish, or returns ctx.Err() if canceled.
+func (e *Engine) DrainBanQueue(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.executeOneBan() {
+			continue
+		}
+		e.mu.Lock()
+		if e.banQueue.Len() == 0 && e.banInFlight == 0 {
+			e.mu.Unlock()
+			return nil
+		}
+		done := e.ensureBanDoneChLocked()
+		e.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+func (e *Engine) serveBanWorker(ctx context.Context) {
+	for {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			if !e.executeOneBan() {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.banWake:
+		}
+	}
+}
+
+// ClearBan bumps activeGen, clears active cooldown and hit windows, cancels any pending queued
+// ban intent for ip, and records an "unbanned" BanRecord when ip was previously tracked or queued.
 func (e *Engine) ClearBan(ip string) {
 	addr, ok := parseNormalizedIP(strings.TrimSpace(ip))
 	if !ok {
@@ -625,32 +1115,52 @@ func (e *Engine) ClearBan(ip string) {
 	}
 	key := addr.String()
 	e.mu.Lock()
+	now := e.now()
+	removedQueued := e.removeBanQueueLocked(key)
+	hadActiveState := false
 	if elem, exists := e.trackers[key]; exists {
 		st := elem.Value.(*ipState)
-		st.banGen++
-		st.banUntil = 0
-		st.probeHits = nil
-		st.burstHits = nil
+		if st.activeBanUntil > 0 || len(st.activeProbeHits) > 0 || len(st.activeBurstHits) > 0 {
+			hadActiveState = true
+		}
+		st.activeGen++
+		st.activeBanUntil = 0
+		st.activeProbeHits = nil
+		st.activeBurstHits = nil
 	}
+	if removedQueued || hadActiveState {
+		e.bans.push(BanRecord{
+			IP:      key,
+			Time:    now.UTC().Format(time.RFC3339),
+			Outcome: "unbanned",
+		})
+	}
+	e.notifyBanDoneLocked()
 	e.mu.Unlock()
 }
 
-// Stats returns a point-in-time snapshot of engine counters and WAN exemptions.
+// Stats returns a point-in-time snapshot of engine counters, effective mode, and WAN exemptions.
 func (e *Engine) Stats() Stats {
-	monitorOnly := e.isMonitorOnly()
 	e.mu.Lock()
-	wan := make([]string, len(e.wanIPStrings))
-	copy(wan, e.wanIPStrings)
+	snap := e.snap
+	wan := make([]string, len(snap.WanIPStrings))
+	copy(wan, snap.WanIPStrings)
 	st := Stats{
-		Running:      e.running.Load(),
-		MonitorOnly:  monitorOnly,
-		Received:     e.received,
-		DroppedParse: e.droppedParse,
-		Exempted:     e.exempted,
-		Triggered:    e.triggered,
-		MonitorBans:  e.monitorBans,
-		TrackedIPs:   len(e.trackers),
-		WanIPs:       wan,
+		Running:        e.running.Load(),
+		StartedAt:      e.startedAt,
+		ConfiguredMode: snap.ConfiguredMode,
+		EffectiveMode:  snap.EffectiveMode,
+		DegradedReason: snap.DegradedReason,
+		Received:       e.received,
+		DroppedParse:   e.droppedParse,
+		DroppedQueue:   e.droppedQueue,
+		Exempted:       e.exempted,
+		Triggered:      e.triggered,
+		MonitorBans:    e.monitorBans,
+		BanErrors:      e.banErrors,
+		TrackedIPs:     len(e.trackers),
+		WanIPs:         wan,
+		WanVerified:    snap.WanVerified,
 	}
 	e.mu.Unlock()
 	return st
@@ -677,8 +1187,9 @@ func (e *Engine) Bans() []BanRecord {
 
 func (e *Engine) gc(now time.Time) {
 	e.mu.Lock()
-	probeWin := e.cfg.Linkage.ProbeWindow
-	burstWin := e.cfg.Linkage.BurstWindow
+	l := e.snap.cfg.Linkage
+	probeWin := l.ProbeWindow
+	burstWin := l.BurstWindow
 	maxWin := max(60, max(probeWin, burstWin))
 	idleCutoff := now.Add(-time.Duration(maxWin) * time.Second)
 	probeCutoff := now.Add(-time.Duration(max(0, probeWin)) * time.Second)
@@ -689,16 +1200,28 @@ func (e *Engine) gc(now time.Time) {
 		next := elem.Next()
 		st := elem.Value.(*ipState)
 		if probeWin > 0 {
-			st.probeHits = pruneHits(st.probeHits, probeCutoff)
+			st.activeProbeHits = pruneHits(st.activeProbeHits, probeCutoff)
+			st.monitorProbeHits = pruneHits(st.monitorProbeHits, probeCutoff)
 		} else {
-			st.probeHits = nil
+			st.activeProbeHits = nil
+			st.monitorProbeHits = nil
 		}
 		if burstWin > 0 {
-			st.burstHits = pruneHits(st.burstHits, burstCutoff)
+			st.activeBurstHits = pruneHits(st.activeBurstHits, burstCutoff)
+			st.monitorBurstHits = pruneHits(st.monitorBurstHits, burstCutoff)
 		} else {
-			st.burstHits = nil
+			st.activeBurstHits = nil
+			st.monitorBurstHits = nil
 		}
-		if st.banUntil <= nowUnix && len(st.probeHits) == 0 && len(st.burstHits) == 0 && st.lastSeen.Before(idleCutoff) {
+		_, queued := e.banQueueIdx[st.ip]
+		if !queued &&
+			st.activeBanUntil <= nowUnix &&
+			st.monitorCooldownUntil <= nowUnix &&
+			len(st.activeProbeHits) == 0 &&
+			len(st.activeBurstHits) == 0 &&
+			len(st.monitorProbeHits) == 0 &&
+			len(st.monitorBurstHits) == 0 &&
+			st.lastSeen.Before(idleCutoff) {
 			e.order.Remove(elem)
 			delete(e.trackers, st.ip)
 		}
@@ -708,8 +1231,8 @@ func (e *Engine) gc(now time.Time) {
 }
 
 // Run binds NginxSockPath (unixgram, 0600) and WatchSockPath (unix stream, 0600),
-// processes syslog datagrams and JSON-line IPC requests, runs periodic GC, and
-// removes both socket files on exit.
+// runs the async ban worker, processes syslog datagrams and JSON-line IPC requests,
+// runs periodic GC, and removes both socket files on exit.
 func (e *Engine) Run(ctx context.Context) error {
 	if err := ensureSocketDir(e.opts.NginxSockPath); err != nil {
 		return err
@@ -755,6 +1278,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.ipcDone = false
 	e.ipcMu.Unlock()
 
+	e.mu.Lock()
+	e.startedAt = e.now().UTC().Format(time.RFC3339)
+	e.mu.Unlock()
+
 	e.running.Store(true)
 	defer func() {
 		e.running.Store(false)
@@ -770,6 +1297,12 @@ func (e *Engine) Run(ctx context.Context) error {
 		_ = nginxConn.Close()
 		_ = watchLn.Close()
 		e.closeActiveIPCConns()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		e.serveBanWorker(ctx)
 	}()
 
 	wg.Add(1)
@@ -1002,19 +1535,25 @@ func (e *Engine) reloadFromSources() error {
 		cfg = loaded
 	} else {
 		e.mu.Lock()
-		cfg = cloneConfig(e.cfg)
+		cfg = cloneConfig(e.snap.cfg)
 		e.mu.Unlock()
 	}
 
 	var wanIPs []netip.Addr
-	if e.opts.LoadWanIPs != nil {
+	fwActive := true
+	wanVerified := true
+	if e.opts.LoadState != nil {
+		fwActive, wanIPs, wanVerified = e.opts.LoadState()
+	} else if e.opts.LoadWanIPs != nil {
 		wanIPs = e.opts.LoadWanIPs()
 	} else {
 		e.mu.Lock()
-		wanIPs = append([]netip.Addr(nil), e.wanAddrs...)
+		wanIPs = append([]netip.Addr(nil), e.snap.wanAddrs...)
+		fwActive = e.snap.FirewallActive
+		wanVerified = e.snap.WanVerified
 		e.mu.Unlock()
 	}
-	e.ReloadConfig(cfg, wanIPs)
+	e.ReloadSnapshot(cfg, wanIPs, wanVerified, fwActive)
 	return nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,11 +34,25 @@ func TestRunUnixSockets(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.Linkage.Mode = "active"
 	cfg.Linkage.ProbeThreshold = 1
+	cfg.Sites = []config.SiteConfig{
+		{
+			ID:          "app",
+			Enabled:     true,
+			AccessScope: "public",
+			LinkageMode: "inherit",
+			ProbeBlock:  true,
+		},
+	}
+
 	bannedCh := make(chan string, 1)
 	eng := NewEngine(cfg, Options{
 		NginxSockPath: nginxSock,
 		WatchSockPath: watchSock,
+		LoadState: func() (bool, []netip.Addr, bool) {
+			return true, []netip.Addr{netip.MustParseAddr("198.51.100.1")}, true
+		},
 		BanFunc: func(ip string, timeoutSec int) error {
 			bannedCh <- ip
 			return nil
@@ -72,13 +87,13 @@ func TestRunUnixSockets(t *testing.T) {
 		}
 	}
 
-	// Send syslog datagram to nginx.sock.
+	// Send V2 syslog datagram to nginx.sock.
 	dgramConn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: nginxSock, Net: "unixgram"})
 	if err != nil {
 		t.Fatalf("dial unixgram failed: %v", err)
 	}
 	defer dgramConn.Close()
-	msg := `<134>Dec 29 22:00:00 guardlab_sec: {"ip":"198.51.100.70","host":"app.example.com","port":"8443","status":403,"method":"GET","uri":"/.env","probe":1,"limit":"PASSED"}`
+	msg := `<134>Dec 30 01:00:00 guardlab_sec: {"ip":"198.51.100.70","site":"app","host":"app.example.test","port":"8443","status":403,"method":"GET","uri_cat":"probe:env","probe":1,"limit":"PASSED"}`
 	if _, err := dgramConn.Write([]byte(msg)); err != nil {
 		t.Fatalf("write unixgram failed: %v", err)
 	}
@@ -120,8 +135,24 @@ func TestRunUnixSockets(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !resp.OK || !resp.Stats.Running || resp.Stats.Triggered != 1 {
+	if !resp.OK || !resp.Stats.Running || resp.Stats.Triggered != 1 || resp.Stats.EffectiveMode != "active" || !resp.Stats.WanVerified {
 		t.Fatalf("unexpected ipc stats response: %+v", resp)
+	}
+
+	// Reload snapshot to monitor mode (degraded wan_unverified) and verify IPC reflects it.
+	eng.ReloadSnapshot(cfg, nil, false, true)
+	if _, err := ipcConn.Write([]byte(`{"op":"stats"}` + "\n")); err != nil {
+		t.Fatalf("write ipc reload stats failed: %v", err)
+	}
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read ipc reload stats failed: %v", err)
+	}
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal ipc reload stats failed: %v", err)
+	}
+	if resp.Stats.EffectiveMode != "monitor" || resp.Stats.DegradedReason != "wan_unverified" {
+		t.Fatalf("expected degraded stats after ReloadSnapshot, got %+v", resp.Stats)
 	}
 
 	// Cancel while ipcConn is still open to verify Run closes active IPC connections immediately.

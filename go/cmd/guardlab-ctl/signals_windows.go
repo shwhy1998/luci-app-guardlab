@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 )
@@ -15,3 +16,5 @@ func setupWatchSignals() (stopCh <-chan os.Signal, reloadCh <-chan os.Signal, cl
 		signal.Stop(stop)
 	}
 }
+
+func detachCmd(_ *exec.Cmd) {}

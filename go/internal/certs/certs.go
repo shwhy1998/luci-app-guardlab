@@ -13,19 +13,34 @@ import (
 	"time"
 )
 
+const (
+	StatusValid        = "valid"
+	StatusExpiringSoon = "expiring_soon"
+	StatusExpired      = "expired"
+	StatusNotYetValid  = "not_yet_valid"
+	StatusKeyMismatch  = "key_mismatch"
+	StatusUnreadable   = "unreadable"
+
+	expiringSoonWindowDays = 14
+)
+
 // CertInfo describes public X.509 metadata for an ACME certificate/key pair.
 // Private key material is never stored in or returned from this struct.
 type CertInfo struct {
-	Name       string   `json:"name"`
-	CertPath   string   `json:"cert_path"`
-	KeyPath    string   `json:"key_path"`
-	CommonName string   `json:"common_name"`
-	DNSNames   []string `json:"dns_names"`
-	NotAfter   string   `json:"not_after"`
-	DaysLeft   int      `json:"days_left"`
-	Expired    bool     `json:"expired"`
-	KeyMatch   bool     `json:"key_match"`
-	Error      string   `json:"error,omitempty"`
+	Name         string   `json:"name"`
+	CertPath     string   `json:"cert_path"`
+	KeyPath      string   `json:"key_path"`
+	CommonName   string   `json:"common_name"`
+	DNSNames     []string `json:"dns_names"`
+	NotBefore    string   `json:"not_before"`
+	NotAfter     string   `json:"not_after"`
+	DaysLeft     int      `json:"days_left"`
+	Expired      bool     `json:"expired"`
+	NotYetValid  bool     `json:"not_yet_valid"`
+	ExpiringSoon bool     `json:"expiring_soon"`
+	KeyMatch     bool     `json:"key_match"`
+	Status       string   `json:"status"`
+	Error        string   `json:"error,omitempty"`
 }
 
 // ScanDir scans dir for <base>.key paired with <base>.fullchain.crt (preferred)
@@ -82,14 +97,16 @@ func ScanDir(dir string) ([]CertInfo, error) {
 
 // ValidatePair validates that certPath and keyPath are clean absolute paths,
 // point to readable files, form a matching X.509 certificate/private-key pair,
-// and parses the leaf certificate metadata. Expired certificates return Expired=true
-// with nil error unless the files are unreadable, invalid, or mismatched.
+// and parses the leaf certificate metadata. Expired or not-yet-valid certificates
+// return nil error with Expired/NotYetValid and Status populated unless the
+// files are unreadable, invalid, or mismatched.
 func ValidatePair(certPath, keyPath string) (CertInfo, error) {
 	info := CertInfo{
 		Name:     certBaseName(certPath),
 		CertPath: certPath,
 		KeyPath:  keyPath,
 		DNSNames: []string{},
+		Status:   StatusUnreadable,
 	}
 
 	if err := validatePath(certPath, "certificate"); err != nil {
@@ -111,11 +128,18 @@ func ValidatePair(certPath, keyPath string) (CertInfo, error) {
 
 	tlsCert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			info.Status = StatusUnreadable
+		} else {
+			info.Status = StatusKeyMismatch
+		}
 		err = fmt.Errorf("invalid or mismatched certificate/key pair: %w", err)
 		info.Error = err.Error()
 		return info, err
 	}
 	if len(tlsCert.Certificate) == 0 {
+		info.Status = StatusKeyMismatch
 		err := errors.New("certificate file contains no certificates")
 		info.Error = err.Error()
 		return info, err
@@ -123,24 +147,151 @@ func ValidatePair(certPath, keyPath string) (CertInfo, error) {
 
 	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
 	if err != nil {
+		info.Status = StatusKeyMismatch
 		err = fmt.Errorf("parse leaf certificate: %w", err)
 		info.Error = err.Error()
 		return info, err
 	}
 
 	now := time.Now().UTC()
+	notBefore := leaf.NotBefore.UTC()
 	notAfter := leaf.NotAfter.UTC()
 	dnsNames := make([]string, len(leaf.DNSNames))
 	copy(dnsNames, leaf.DNSNames)
 
 	info.CommonName = leaf.Subject.CommonName
 	info.DNSNames = dnsNames
+	info.NotBefore = notBefore.Format(time.RFC3339)
 	info.NotAfter = notAfter.Format(time.RFC3339)
-	info.DaysLeft = int(math.Floor(notAfter.Sub(now).Hours() / 24))
+	info.DaysLeft = int(math.Floor(float64(notAfter.Sub(now)) / float64(24*time.Hour)))
 	info.Expired = now.After(notAfter)
+	info.NotYetValid = now.Before(notBefore)
+	info.ExpiringSoon = !info.Expired && !info.NotYetValid && info.DaysLeft <= expiringSoonWindowDays
 	info.KeyMatch = true
 
+	switch {
+	case info.Expired:
+		info.Status = StatusExpired
+	case info.NotYetValid:
+		info.Status = StatusNotYetValid
+	case info.ExpiringSoon:
+		info.Status = StatusExpiringSoon
+	default:
+		info.Status = StatusValid
+	}
+
 	return info, nil
+}
+
+// ValidatePairUsable validates a certificate/key pair with ValidatePair and
+// additionally rejects expired or not-yet-valid certificates. Both "valid" and
+// "expiring_soon" certificates are accepted.
+func ValidatePairUsable(certPath, keyPath string) (CertInfo, error) {
+	info, err := ValidatePair(certPath, keyPath)
+	if err != nil {
+		return info, err
+	}
+	if info.Expired {
+		err := fmt.Errorf("certificate is expired (not_after=%s)", info.NotAfter)
+		info.Error = err.Error()
+		return info, err
+	}
+	if info.NotYetValid {
+		err := fmt.Errorf("certificate is not yet valid (not_before=%s)", info.NotBefore)
+		info.Error = err.Error()
+		return info, err
+	}
+	if info.Status != StatusValid && info.Status != StatusExpiringSoon {
+		err := fmt.Errorf("certificate is not usable (status=%s)", info.Status)
+		info.Error = err.Error()
+		return info, err
+	}
+	return info, nil
+}
+
+// CoversDomain reports whether the certificate covers domain using SAN DNSNames
+// (when non-empty) or CommonName fallback (only when len(DNSNames) == 0).
+// Matching is case-insensitive and supports RFC 6125 single-label wildcards.
+func CoversDomain(info CertInfo, domain string) bool {
+	target, ok := normalizeDomain(domain)
+	if !ok {
+		return false
+	}
+
+	if len(info.DNSNames) > 0 {
+		for _, san := range info.DNSNames {
+			if matchDomainPattern(san, target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if info.CommonName == "" {
+		return false
+	}
+	return matchDomainPattern(info.CommonName, target)
+}
+
+// UncoveredDomains returns the subset of domains not covered by info, preserving order.
+func UncoveredDomains(info CertInfo, domains []string) []string {
+	uncovered := make([]string, 0)
+	for _, d := range domains {
+		if !CoversDomain(info, d) {
+			uncovered = append(uncovered, d)
+		}
+	}
+	return uncovered
+}
+
+func normalizeDomain(domain string) (string, bool) {
+	if domain == "" {
+		return "", false
+	}
+	for _, r := range domain {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	d := strings.Trim(domain, " ")
+	if d == "" || strings.ContainsRune(d, ' ') {
+		return "", false
+	}
+	d = strings.ToLower(d)
+	d = strings.TrimSuffix(d, ".")
+	if d == "" || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") || strings.Contains(d, "..") {
+		return "", false
+	}
+	return d, true
+}
+
+func matchDomainPattern(rawPattern, target string) bool {
+	pattern, ok := normalizeDomain(rawPattern)
+	if !ok {
+		return false
+	}
+	if pattern == target {
+		return true
+	}
+	if !strings.HasPrefix(pattern, "*.") {
+		return false
+	}
+	if strings.ContainsRune(target, '*') {
+		return false
+	}
+	base := pattern[2:]
+	if base == "" || strings.ContainsRune(base, '*') {
+		return false
+	}
+	suffix := "." + base
+	if !strings.HasSuffix(target, suffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(target, suffix)
+	if prefix == "" || strings.ContainsRune(prefix, '.') {
+		return false
+	}
+	return true
 }
 
 func resolveCertPath(dir, base string) string {

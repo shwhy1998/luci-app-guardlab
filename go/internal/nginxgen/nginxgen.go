@@ -1,6 +1,7 @@
 package nginxgen
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,45 +24,115 @@ import (
 )
 
 const (
+	ManagedHeader   = "# Managed by GuardLab V2. Do not edit manually."
+	ManagedConfName = "guardlab.conf"
+
+	CodePortConflictLuci   = "PORT_CONFLICT_LUCI"
+	CodePortConflictSite   = "PORT_CONFLICT_SITE"
+	CodeTLSMismatch        = "TLS_MISMATCH"
+	CodeDomainConflict     = "DOMAIN_CONFLICT"
+	CodeInvalidDomain      = "INVALID_DOMAIN"
+	CodeInvalidUpstream    = "INVALID_UPSTREAM"
+	CodeInvalidCIDR        = "INVALID_CIDR"
+	CodeInvalidPath        = "INVALID_PATH"
+	CodeInvalidCert        = "INVALID_CERT"
+	CodeInvalidLimit       = "INVALID_LIMIT"
+	CodeInvalidTimeout     = "INVALID_TIMEOUT"
+	CodeInvalidBodySize    = "INVALID_BODY_SIZE"
+	CodeInvalidListenIP    = "INVALID_LISTEN_IP"
+	CodeMissingAllowlist   = "MISSING_ALLOWLIST"
+	CodeUnmanagedFile      = "UNMANAGED_FILE_CONFLICT"
+	CodeLegacyFilesPresent = "LEGACY_FILES_PRESENT"
+	CodeTestFailed         = "TEST_FAILED"
+	CodeReloadFailed       = "RELOAD_FAILED"
+	CodeVerifyFailed       = "VERIFY_FAILED"
+	CodeRestoreFailed      = "RESTORE_FAILED"
+	CodeInvalidSiteID      = "INVALID_SITE_ID"
+	CodeInvalidPort        = "INVALID_PORT"
+	CodeInvalidAccessScope = "INVALID_ACCESS_SCOPE"
+	CodeInvalidHeader      = "INVALID_HEADER"
+	CodeInvalidLinkageMode = "INVALID_LINKAGE_MODE"
+
 	defaultSockPath      = "/var/run/guardlab/nginx.sock"
 	defaultNginxConfPath = "/etc/nginx/uci.conf"
-	httpConfName         = "guardlab-http.conf"
-	sitesConfName        = "guardlab-sites.conf"
-	httpPlaceholder      = "# Managed by GuardLab. No enabled proxy sites.\n"
-	sitesPlaceholder     = "# Managed by GuardLab. No enabled proxy sites.\n"
+	candidateConfName    = ".guardlab.conf.cand"
+	backupConfName       = "guardlab.conf.bak"
+	legacyHTTPConfName   = "guardlab-http.conf"
+	legacySitesConfName  = "guardlab-sites.conf"
 	maxErrorMsgBytes     = 4096
 )
 
 var (
-	domainRe      = regexp.MustCompile(`^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
-	hostLabelRe   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
-	upstreamRe    = regexp.MustCompile(`^https?://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?(?:/[A-Za-z0-9._/-]*)?$`)
-	probePathRe   = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
-	maxBodySizeRe = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,9}[kKmMgG]?)$`)
-	safePathRe    = regexp.MustCompile(`^/[A-Za-z0-9._/@+-]+$`)
+	siteIDRe          = regexp.MustCompile(`^[A-Za-z0-9_]{1,32}$`)
+	domainRe          = regexp.MustCompile(`^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
+	hostLabelRe       = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	upstreamRe        = regexp.MustCompile(`^https?://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?(?:/[A-Za-z0-9._/-]*)?$`)
+	probePathRe       = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+	maxBodySizeRe     = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,9}[kKmMgG]?)$`)
+	safePathRe        = regexp.MustCompile(`^/[A-Za-z0-9._/@+-]+$`)
+	realIPDirectiveRe = regexp.MustCompile(`\b(?:set_real_ip_from|real_ip_header)\b`)
 )
 
-// Files holds rendered nginx drop-in configuration contents.
-type Files struct {
-	HTTPConf  string
-	SitesConf string
+// ValidationError is a structured field-level error returned by validation,
+// ownership checks, rendering, and atomic apply/rollback routines.
+type ValidationError struct {
+	Code    string `json:"code"`
+	SiteID  string `json:"site_id,omitempty"`
+	Field   string `json:"field,omitempty"`
+	Message string `json:"message"`
 }
 
-// ApplyOptions configures disk writes, validation hooks, and rollback behavior.
+func (e *ValidationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	switch {
+	case e.SiteID != "" && e.Field != "":
+		return fmt.Sprintf("%s (site %s.%s): %s", e.Code, e.SiteID, e.Field, e.Message)
+	case e.SiteID != "":
+		return fmt.Sprintf("%s (site %s): %s", e.Code, e.SiteID, e.Message)
+	case e.Field != "":
+		return fmt.Sprintf("%s (%s): %s", e.Code, e.Field, e.Message)
+	default:
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+}
+
+// ListenerGroup describes a unique (bind, port, tls) listening socket shared
+// by one or more enabled sites.
+type ListenerGroup struct {
+	Bind        string `json:"bind"`
+	Port        int    `json:"port"`
+	TLS         bool   `json:"tls"`
+	SNIFallback bool   `json:"sni_fallback"`
+}
+
+// RenderResult holds the rendered single-file guardlab.conf and derived metadata.
+type RenderResult struct {
+	Conf            string          `json:"conf"`
+	EnabledSites    int             `json:"enabled_sites"`
+	TotalSites      int             `json:"total_sites"`
+	AutoExemptPorts []string        `json:"auto_exempt_ports"`
+	ListenerGroups  []ListenerGroup `json:"listener_groups"`
+}
+
+// ApplyOptions configures disk writes, validation hooks, post-reload verification,
+// and rollback behavior for ApplySites.
 type ApplyOptions struct {
-	ConfDir      string
-	BackupDir    string
-	NginxUCIPath string
-	ErrorPath    string
-	SockPath     string
-	BootSafe     bool
-	RunTest      func(confPath string) error
-	RunReload    func() error
-	RunInitLan   func() error
-	ValidateCert func(certPath, keyPath string) error
+	ConfDir       string
+	BackupDir     string
+	NginxUCIPath  string
+	ErrorPath     string
+	SockPath      string
+	BootSafe      bool
+	RunTest       func(confPath string) error
+	RunReload     func() error
+	VerifyApplied func(res RenderResult) error
+	ValidateCert  func(certPath, keyPath string) error
 }
 
-// LastError records the most recent validation, test, or reload failure.
+// LastError records the most recent validation, ownership, test, reload, verify,
+// or restore failure.
 type LastError struct {
 	Time    string `json:"time"`
 	Stage   string `json:"stage"`
@@ -78,13 +149,14 @@ type validatedSite struct {
 	readTimeout     int
 	allowCIDRs      []string
 	denyCIDRs       []string
-	limitZone       string
+	limitReqZone    string
+	limitConnZone   string
 	limitRate       int
 	limitBurst      int
 	limitConn       int
 }
 
-type fallbackKey struct {
+type listenerKey struct {
 	bind string
 	port int
 	tls  bool
@@ -99,7 +171,7 @@ type fileBackup struct {
 }
 
 func defaultValidateCert(certPath, keyPath string) error {
-	_, err := certs.ValidatePair(certPath, keyPath)
+	_, err := certs.ValidatePairUsable(certPath, keyPath)
 	return err
 }
 
@@ -116,24 +188,111 @@ func defaultRunTest(confPath string) error {
 	return nil
 }
 
-// ValidateAndRender validates guardlab proxy sites, LuCI port isolation,
-// and linkage paths, then renders guardlab-http.conf and guardlab-sites.conf.
-func ValidateAndRender(cfg config.Config, luci config.LuciEntryConfig, sockPath string, validateCert func(string, string) error) (Files, error) {
+// DetectExternalRealIP scans non-GuardLab *.conf files in confDir and uciConfPath
+// (ignoring commented lines) for set_real_ip_from or real_ip_header directives.
+// It is read-only and never modifies third-party files.
+func DetectExternalRealIP(confDir, uciConfPath string) bool {
+	if confDir != "" {
+		entries, err := os.ReadDir(confDir)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
+					continue
+				}
+				if name == ManagedConfName || name == legacyHTTPConfName || name == legacySitesConfName {
+					continue
+				}
+				if fileHasRealIPDirective(filepath.Join(confDir, name)) {
+					return true
+				}
+			}
+		}
+	}
+	if uciConfPath != "" {
+		if fileHasRealIPDirective(uciConfPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileHasRealIPDirective(p string) bool {
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		cleaned := stripConfigComment(sc.Text())
+		if cleaned == "" {
+			continue
+		}
+		if realIPDirectiveRe.MatchString(cleaned) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripConfigComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '#' {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// ValidateAndRender validates GuardLab V2 proxy sites, LuCI port isolation,
+// and linkage settings, then renders the single managed guardlab.conf file.
+func ValidateAndRender(cfg config.Config, luci config.LuciEntryConfig, sockPath string, validateCert func(string, string) error) (RenderResult, error) {
 	if validateCert == nil {
 		validateCert = defaultValidateCert
 	}
 	if sockPath == "" {
 		sockPath = defaultSockPath
 	}
-	if cfg.Linkage.Enabled {
-		if err := validateSafePath(sockPath, "socket"); err != nil {
-			return Files{}, err
+
+	switch cfg.Linkage.Mode {
+	case "off", "monitor", "active":
+	default:
+		return RenderResult{}, &ValidationError{
+			Code:    CodeInvalidLinkageMode,
+			Field:   "linkage.mode",
+			Message: fmt.Sprintf("invalid linkage mode %q: expected off|monitor|active", cfg.Linkage.Mode),
+		}
+	}
+
+	if cfg.Linkage.Mode != "off" {
+		if err := validateSafePath(sockPath, "sock_path", "socket"); err != nil {
+			return RenderResult{}, err
 		}
 	}
 
 	extraProbes, err := validateExtraProbePaths(cfg.Linkage.ExtraProbePaths)
 	if err != nil {
-		return Files{}, err
+		return RenderResult{}, err
 	}
 
 	reserved := make(map[int]string)
@@ -145,68 +304,103 @@ func ValidateAndRender(cfg config.Config, luci config.LuciEntryConfig, sockPath 
 	}
 
 	var enabled []validatedSite
+	seenIDs := make(map[string]bool)
 	for _, s := range cfg.Sites {
 		if !s.Enabled {
 			continue
 		}
+		if !siteIDRe.MatchString(s.ID) {
+			return RenderResult{}, &ValidationError{
+				Code:    CodeInvalidSiteID,
+				SiteID:  s.ID,
+				Field:   "id",
+				Message: fmt.Sprintf("invalid site ID %q: must match ^[A-Za-z0-9_]{1,32}$", s.ID),
+			}
+		}
+		if seenIDs[s.ID] {
+			return RenderResult{}, &ValidationError{
+				Code:    CodeInvalidSiteID,
+				SiteID:  s.ID,
+				Field:   "id",
+				Message: fmt.Sprintf("duplicate enabled site ID %q", s.ID),
+			}
+		}
+		seenIDs[s.ID] = true
+
 		vs, err := validateSite(s, reserved, validateCert)
 		if err != nil {
-			return Files{}, fmt.Errorf("site %q: %w", s.ID, err)
+			return RenderResult{}, err
 		}
 		enabled = append(enabled, vs)
 	}
 
 	if err := checkSiteConflicts(enabled); err != nil {
-		return Files{}, err
+		return RenderResult{}, err
 	}
 
+	autoExempt := cfg.AutoExemptTCPPorts()
 	if len(enabled) == 0 {
-		return Files{
-			HTTPConf:  httpPlaceholder,
-			SitesConf: sitesPlaceholder,
+		return RenderResult{
+			Conf:            ManagedHeader + "\n# No enabled proxy sites.\n",
+			EnabledSites:    0,
+			TotalSites:      len(cfg.Sites),
+			AutoExemptPorts: autoExempt,
 		}, nil
 	}
 
-	return Files{
-		HTTPConf:  renderHTTPConf(enabled, extraProbes),
-		SitesConf: renderSitesConf(enabled, cfg.Linkage.Enabled, sockPath),
+	groups := buildListenerGroups(enabled)
+	conf := renderGuardLabConf(enabled, groups, extraProbes, cfg.Linkage.Mode, sockPath)
+	return RenderResult{
+		Conf:            conf,
+		EnabledSites:    len(enabled),
+		TotalSites:      len(cfg.Sites),
+		AutoExemptPorts: autoExempt,
+		ListenerGroups:  groups,
 	}, nil
 }
 
 func validateSite(s config.SiteConfig, reserved map[int]string, validateCert func(string, string) error) (validatedSite, error) {
 	vs := validatedSite{cfg: s}
+	verr := func(code, field, msg string) (validatedSite, error) {
+		return vs, &ValidationError{
+			Code:    code,
+			SiteID:  s.ID,
+			Field:   field,
+			Message: msg,
+		}
+	}
 
 	if s.ListenPort < 1 || s.ListenPort > 65535 {
-		return vs, fmt.Errorf("invalid listen_port: %d", s.ListenPort)
+		return verr(CodeInvalidPort, "listen_port", fmt.Sprintf("invalid listen_port: %d", s.ListenPort))
 	}
 	if kind, clash := reserved[s.ListenPort]; clash {
-		return vs, fmt.Errorf("listen_port %d conflicts with LuCI %s port", s.ListenPort, kind)
+		return verr(CodePortConflictLuci, "listen_port", fmt.Sprintf("listen_port %d conflicts with LuCI %s port", s.ListenPort, kind))
 	}
 
 	if s.ListenIP != "" {
 		addr, err := netip.ParseAddr(s.ListenIP)
 		if err != nil || addr.Zone() != "" {
-			return vs, fmt.Errorf("invalid listen_ip: %q", s.ListenIP)
+			return verr(CodeInvalidListenIP, "listen_ip", fmt.Sprintf("invalid listen_ip: %q", s.ListenIP))
 		}
 	}
 	vs.bind, vs.isV6, vs.isWildcardV4, vs.bindsWildcardV6 = canonicalListenBind(s.ListenIP, s.IPv6)
 
 	if len(s.Domains) == 0 {
-		return vs, errors.New("at least one domain is required")
+		return verr(CodeInvalidDomain, "domains", "at least one domain is required")
 	}
 	seenDomains := make(map[string]bool, len(s.Domains))
 	for _, d := range s.Domains {
-		if err := validateDomain(d); err != nil {
+		if err := validateDomain(s.ID, d); err != nil {
 			return vs, err
 		}
 		low := strings.ToLower(d)
 		if seenDomains[low] {
-			return vs, fmt.Errorf("duplicate domain in site: %q", d)
+			return verr(CodeDomainConflict, "domains", fmt.Sprintf("duplicate domain in site: %q", d))
 		}
 		seenDomains[low] = true
 	}
 
-	if err := validateUpstream(s.Upstream); err != nil {
+	if err := validateUpstream(s.ID, s.Upstream); err != nil {
 		return vs, err
 	}
 
@@ -215,7 +409,7 @@ func validateSite(s config.SiteConfig, reserved map[int]string, validateCert fun
 		maxBody = "64m"
 	}
 	if !maxBodySizeRe.MatchString(maxBody) {
-		return vs, fmt.Errorf("invalid max_body_size: %q", s.MaxBodySize)
+		return verr(CodeInvalidBodySize, "max_body_size", fmt.Sprintf("invalid max_body_size: %q", s.MaxBodySize))
 	}
 	vs.maxBodySize = maxBody
 
@@ -224,79 +418,85 @@ func validateSite(s config.SiteConfig, reserved map[int]string, validateCert fun
 		readTimeout = 120
 	}
 	if readTimeout < 10 || readTimeout > 3600 {
-		return vs, fmt.Errorf("invalid read_timeout: %d (must be 10..3600)", s.ReadTimeout)
+		return verr(CodeInvalidTimeout, "read_timeout", fmt.Sprintf("invalid read_timeout: %d (must be 10..3600)", s.ReadTimeout))
 	}
 	vs.readTimeout = readTimeout
 
 	switch s.AccessScope {
 	case "public", "lan_only", "allowlist_only":
 	default:
-		return vs, fmt.Errorf("invalid access_scope: %q", s.AccessScope)
+		return verr(CodeInvalidAccessScope, "access_scope", fmt.Sprintf("invalid access_scope: %q", s.AccessScope))
+	}
+
+	switch s.LinkageMode {
+	case "inherit", "monitor", "off":
+	default:
+		return verr(CodeInvalidLinkageMode, "linkage_mode", fmt.Sprintf("invalid linkage_mode: %q (expected inherit|monitor|off)", s.LinkageMode))
 	}
 
 	switch s.XFrameOptions {
 	case "SAMEORIGIN", "DENY", "off":
 	default:
-		return vs, fmt.Errorf("invalid x_frame_options: %q", s.XFrameOptions)
+		return verr(CodeInvalidHeader, "x_frame_options", fmt.Sprintf("invalid x_frame_options: %q", s.XFrameOptions))
 	}
 
 	switch s.LimitMode {
 	case "off":
 	case "relaxed":
-		vs.limitZone = zoneName(s.ID)
+		vs.limitReqZone, vs.limitConnZone = siteZones(s.ID)
 		vs.limitRate = 20
 		vs.limitBurst = 60
 		vs.limitConn = 30
 	case "strict":
-		vs.limitZone = zoneName(s.ID)
+		vs.limitReqZone, vs.limitConnZone = siteZones(s.ID)
 		vs.limitRate = 5
 		vs.limitBurst = 15
 		vs.limitConn = 10
 	case "custom":
 		if s.LimitRate < 1 || s.LimitRate > 1000 {
-			return vs, fmt.Errorf("invalid limit_rate: %d (must be 1..1000)", s.LimitRate)
+			return verr(CodeInvalidLimit, "limit_rate", fmt.Sprintf("invalid limit_rate: %d (must be 1..1000)", s.LimitRate))
 		}
 		if s.LimitBurst < 1 || s.LimitBurst > 5000 {
-			return vs, fmt.Errorf("invalid limit_burst: %d (must be 1..5000)", s.LimitBurst)
+			return verr(CodeInvalidLimit, "limit_burst", fmt.Sprintf("invalid limit_burst: %d (must be 1..5000)", s.LimitBurst))
 		}
 		if s.LimitConn < 1 || s.LimitConn > 1000 {
-			return vs, fmt.Errorf("invalid limit_conn: %d (must be 1..1000)", s.LimitConn)
+			return verr(CodeInvalidLimit, "limit_conn", fmt.Sprintf("invalid limit_conn: %d (must be 1..1000)", s.LimitConn))
 		}
-		vs.limitZone = zoneName(s.ID)
+		vs.limitReqZone, vs.limitConnZone = siteZones(s.ID)
 		vs.limitRate = s.LimitRate
 		vs.limitBurst = s.LimitBurst
 		vs.limitConn = s.LimitConn
 	default:
-		return vs, fmt.Errorf("invalid limit_mode: %q", s.LimitMode)
+		return verr(CodeInvalidLimit, "limit_mode", fmt.Sprintf("invalid limit_mode: %q", s.LimitMode))
 	}
 
 	for _, raw := range s.AllowCIDRs {
-		c, err := validateCIDR(raw)
+		c, err := validateCIDR(s.ID, "allow_cidrs", raw)
 		if err != nil {
-			return vs, fmt.Errorf("invalid allow_cidrs entry: %w", err)
+			return vs, err
 		}
 		vs.allowCIDRs = append(vs.allowCIDRs, c)
 	}
 	for _, raw := range s.DenyCIDRs {
-		c, err := validateCIDR(raw)
+		c, err := validateCIDR(s.ID, "deny_cidrs", raw)
 		if err != nil {
-			return vs, fmt.Errorf("invalid deny_cidrs entry: %w", err)
+			return vs, err
 		}
 		vs.denyCIDRs = append(vs.denyCIDRs, c)
 	}
 	if s.AccessScope == "allowlist_only" && len(vs.allowCIDRs) == 0 {
-		return vs, errors.New("allowlist_only requires at least one allow_cidrs entry")
+		return verr(CodeMissingAllowlist, "allow_cidrs", "allowlist_only requires at least one allow_cidrs entry")
 	}
 
 	if s.TLS {
-		if err := validateSafePath(s.CertPath, "certificate"); err != nil {
+		if err := validateSiteSafePath(s.ID, "cert_path", s.CertPath, "certificate"); err != nil {
 			return vs, err
 		}
-		if err := validateSafePath(s.KeyPath, "key"); err != nil {
+		if err := validateSiteSafePath(s.ID, "key_path", s.KeyPath, "key"); err != nil {
 			return vs, err
 		}
 		if err := validateCert(s.CertPath, s.KeyPath); err != nil {
-			return vs, fmt.Errorf("TLS certificate validation failed: %w", err)
+			return verr(CodeInvalidCert, "cert_path", fmt.Sprintf("TLS certificate validation failed: %v", err))
 		}
 	}
 
@@ -314,7 +514,12 @@ func checkSiteConflicts(sites []validatedSite) error {
 				continue
 			}
 			if a.cfg.TLS != b.cfg.TLS {
-				return fmt.Errorf("TLS mismatch between sites %q and %q on port %d", a.cfg.ID, b.cfg.ID, a.cfg.ListenPort)
+				return &ValidationError{
+					Code:    CodeTLSMismatch,
+					SiteID:  b.cfg.ID,
+					Field:   "tls",
+					Message: fmt.Sprintf("TLS mismatch between sites %q and %q on port %d", a.cfg.ID, b.cfg.ID, a.cfg.ListenPort),
+				}
 			}
 			domSet := make(map[string]bool, len(a.cfg.Domains))
 			for _, d := range a.cfg.Domains {
@@ -322,12 +527,55 @@ func checkSiteConflicts(sites []validatedSite) error {
 			}
 			for _, d := range b.cfg.Domains {
 				if domSet[strings.ToLower(d)] {
-					return fmt.Errorf("conflicting domain %q on port %d between sites %q and %q", d, a.cfg.ListenPort, a.cfg.ID, b.cfg.ID)
+					return &ValidationError{
+						Code:    CodeDomainConflict,
+						SiteID:  b.cfg.ID,
+						Field:   "domains",
+						Message: fmt.Sprintf("conflicting domain %q on port %d between sites %q and %q", d, a.cfg.ListenPort, a.cfg.ID, b.cfg.ID),
+					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func buildListenerGroups(sites []validatedSite) []ListenerGroup {
+	byKey := make(map[listenerKey]bool)
+	add := func(k listenerKey, fallback bool) {
+		if cur, exists := byKey[k]; exists {
+			byKey[k] = cur || fallback
+		} else {
+			byKey[k] = fallback
+		}
+	}
+
+	for _, s := range sites {
+		add(listenerKey{bind: s.bind, port: s.cfg.ListenPort, tls: s.cfg.TLS}, s.cfg.SNIFallback)
+		if s.cfg.ListenIP == "" && s.cfg.IPv6 {
+			add(listenerKey{bind: "::", port: s.cfg.ListenPort, tls: s.cfg.TLS}, s.cfg.SNIFallback)
+		}
+	}
+
+	groups := make([]ListenerGroup, 0, len(byKey))
+	for k, fb := range byKey {
+		groups = append(groups, ListenerGroup{
+			Bind:        k.bind,
+			Port:        k.port,
+			TLS:         k.tls,
+			SNIFallback: fb,
+		})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Port != groups[j].Port {
+			return groups[i].Port < groups[j].Port
+		}
+		if groups[i].Bind != groups[j].Bind {
+			return groups[i].Bind < groups[j].Bind
+		}
+		return !groups[i].TLS && groups[j].TLS
+	})
+	return groups
 }
 
 func canonicalListenBind(ip string, ipv6 bool) (bind string, isV6 bool, isWildcardV4 bool, bindsWildcardV6 bool) {
@@ -363,52 +611,59 @@ func bindingsOverlap(a, b validatedSite) bool {
 	return false
 }
 
-func validateDomain(d string) error {
-	if d == "" || len(d) > 253 {
-		return fmt.Errorf("invalid domain: %q", d)
-	}
-	if !domainRe.MatchString(d) {
-		return fmt.Errorf("invalid domain: %q", d)
+func validateDomain(siteID, d string) error {
+	if d == "" || len(d) > 253 || !domainRe.MatchString(d) {
+		return &ValidationError{
+			Code:    CodeInvalidDomain,
+			SiteID:  siteID,
+			Field:   "domains",
+			Message: fmt.Sprintf("invalid domain: %q", d),
+		}
 	}
 	return nil
 }
 
-func validateUpstream(raw string) error {
-	if raw == "" || len(raw) > 512 {
-		return fmt.Errorf("invalid upstream: %q", raw)
+func validateUpstream(siteID, raw string) error {
+	verr := func(msg string) error {
+		return &ValidationError{
+			Code:    CodeInvalidUpstream,
+			SiteID:  siteID,
+			Field:   "upstream",
+			Message: msg,
+		}
 	}
-	if !upstreamRe.MatchString(raw) {
-		return fmt.Errorf("invalid upstream: %q", raw)
+	if raw == "" || len(raw) > 512 || !upstreamRe.MatchString(raw) {
+		return verr(fmt.Sprintf("invalid upstream: %q", raw))
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("invalid upstream %q: %w", raw, err)
+		return verr(fmt.Sprintf("invalid upstream %q: %v", raw, err))
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("invalid upstream: %q", raw)
+		return verr(fmt.Sprintf("invalid upstream: %q", raw))
 	}
 	if strings.Contains(u.Path, "..") {
-		return fmt.Errorf("invalid upstream path: %q", raw)
+		return verr(fmt.Sprintf("invalid upstream path: %q", raw))
 	}
 	host := u.Hostname()
 	if host == "" {
-		return fmt.Errorf("invalid upstream host: %q", raw)
+		return verr(fmt.Sprintf("invalid upstream host: %q", raw))
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Zone() != "" {
-			return fmt.Errorf("invalid upstream host: %q", raw)
+			return verr(fmt.Sprintf("invalid upstream host: %q", raw))
 		}
 	} else {
 		for _, label := range strings.Split(host, ".") {
 			if !hostLabelRe.MatchString(label) {
-				return fmt.Errorf("invalid upstream host: %q", raw)
+				return verr(fmt.Sprintf("invalid upstream host: %q", raw))
 			}
 		}
 	}
 	if portStr := u.Port(); portStr != "" {
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("invalid upstream port: %q", raw)
+			return verr(fmt.Sprintf("invalid upstream port: %q", raw))
 		}
 	}
 	return nil
@@ -419,7 +674,11 @@ func validateExtraProbePaths(paths []string) ([]string, error) {
 	var out []string
 	for _, p := range paths {
 		if len(p) > 128 || !probePathRe.MatchString(p) || strings.Contains(p, "..") || strings.Contains(p, "//") {
-			return nil, fmt.Errorf("invalid extra_probe_paths entry: %q", p)
+			return nil, &ValidationError{
+				Code:    CodeInvalidPath,
+				Field:   "extra_probe_paths",
+				Message: fmt.Sprintf("invalid extra_probe_paths entry: %q", p),
+			}
 		}
 		if !seen[p] {
 			seen[p] = true
@@ -429,30 +688,51 @@ func validateExtraProbePaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
-func validateCIDR(raw string) (string, error) {
+func validateCIDR(siteID, field, raw string) (string, error) {
+	verr := func() (string, error) {
+		return "", &ValidationError{
+			Code:    CodeInvalidCIDR,
+			SiteID:  siteID,
+			Field:   field,
+			Message: fmt.Sprintf("invalid %s entry: %q", field, raw),
+		}
+	}
 	if raw == "" {
-		return "", fmt.Errorf("%q", raw)
+		return verr()
 	}
 	if strings.Contains(raw, "/") {
 		p, err := netip.ParsePrefix(raw)
 		if err != nil || p.Addr().Zone() != "" {
-			return "", fmt.Errorf("%q", raw)
+			return verr()
 		}
 		return p.Masked().String(), nil
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil || addr.Zone() != "" {
-		return "", fmt.Errorf("%q", raw)
+		return verr()
 	}
 	return addr.String(), nil
 }
 
-func validateSafePath(p, label string) error {
-	if p == "" || len(p) > 512 {
-		return fmt.Errorf("invalid %s path: %q", label, p)
+func validateSafePath(p, field, label string) error {
+	if p == "" || len(p) > 512 || !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || !safePathRe.MatchString(p) {
+		return &ValidationError{
+			Code:    CodeInvalidPath,
+			Field:   field,
+			Message: fmt.Sprintf("invalid %s path: %q", label, p),
+		}
 	}
-	if !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || !safePathRe.MatchString(p) {
-		return fmt.Errorf("invalid %s path: %q", label, p)
+	return nil
+}
+
+func validateSiteSafePath(siteID, field, p, label string) error {
+	if p == "" || len(p) > 512 || !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || !safePathRe.MatchString(p) {
+		return &ValidationError{
+			Code:    CodeInvalidPath,
+			SiteID:  siteID,
+			Field:   field,
+			Message: fmt.Sprintf("invalid %s path: %q", label, p),
+		}
 	}
 	return nil
 }
@@ -471,31 +751,27 @@ func formatListenAddr(ip string, port int) string {
 	return fmt.Sprintf("%s:%d", ip, port)
 }
 
-func zoneName(id string) string {
-	var b strings.Builder
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
-			b.WriteByte(c)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	clean := strings.Trim(b.String(), "_")
+func siteZones(id string) (reqZone, connZone string) {
+	clean := id
 	if len(clean) > 16 {
 		clean = clean[:16]
 	}
-	if clean == "" {
-		clean = "site"
-	}
 	sum := sha256.Sum256([]byte(id))
-	return fmt.Sprintf("gl_req_%s_%s", clean, hex.EncodeToString(sum[:4]))
+	suffix := fmt.Sprintf("%s_%s", clean, hex.EncodeToString(sum[:4]))
+	return "gl_req_" + suffix, "gl_conn_" + suffix
 }
 
-func renderHTTPConf(sites []validatedSite, extraProbes []string) string {
+func probeRegexForPath(p string) string {
+	escaped := regexp.QuoteMeta(p)
+	if strings.HasSuffix(p, "/") {
+		return "~*^" + escaped
+	}
+	return "~*^" + escaped + "($|/)"
+}
+
+func renderGuardLabConf(sites []validatedSite, groups []ListenerGroup, extraProbes []string, linkageMode, sockPath string) string {
 	var b strings.Builder
-	b.WriteString("# Managed by GuardLab. Do not edit manually.\n")
-	b.WriteString("server_tokens off;\n\n")
+	b.WriteString(ManagedHeader + "\n\n")
 
 	b.WriteString("map $status $gl_sec_log {\n")
 	b.WriteString("    ~^[123] 0;\n")
@@ -516,79 +792,76 @@ func renderHTTPConf(sites []validatedSite, extraProbes []string) string {
 	b.WriteString("    ~*^/(actuator|vendor/phpunit)(/|$) 1;\n")
 	b.WriteString("    ~*^/cgi-bin/\\.%2e 1;\n")
 	for _, p := range extraProbes {
-		escaped := regexp.QuoteMeta(p)
-		if strings.HasSuffix(p, "/") {
-			fmt.Fprintf(&b, "    ~*^%s 1;\n", escaped)
-		} else {
-			fmt.Fprintf(&b, "    ~*^%s($|/) 1;\n", escaped)
-		}
+		fmt.Fprintf(&b, "    %s 1;\n", probeRegexForPath(p))
 	}
 	b.WriteString("}\n\n")
 
+	b.WriteString("map $uri $gl_uri_cat {\n")
+	b.WriteString("    default \"other\";\n")
+	b.WriteString("    ~*^/$ \"root\";\n")
+	b.WriteString("    ~*^/\\.env($|[/.]) \"probe:env\";\n")
+	b.WriteString("    ~*^/\\.(git|svn|hg)(/|$) \"probe:vcs\";\n")
+	b.WriteString("    ~*^/(wp-login\\.php|wp-admin(/|$)|xmlrpc\\.php) \"probe:wp\";\n")
+	b.WriteString("    ~*^/(phpmyadmin|pma|adminer\\.php)(/|$) \"probe:dbadmin\";\n")
+	b.WriteString("    ~*^/(actuator|vendor/phpunit)(/|$) \"probe:framework\";\n")
+	b.WriteString("    ~*^/cgi-bin/\\.%2e \"probe:cgi\";\n")
+	for _, p := range extraProbes {
+		fmt.Fprintf(&b, "    %s \"probe:custom\";\n", probeRegexForPath(p))
+	}
+	b.WriteString("    \"~*^/([A-Za-z0-9._-]{1,24})(?:$|/)\" \"seg:$1\";\n")
+	b.WriteString("}\n\n")
+
 	b.WriteString("log_format guardlab_sec escape=json\n")
-	b.WriteString("    '{\"ip\":\"$remote_addr\",\"host\":\"$host\",\"port\":\"$server_port\",'\n")
-	b.WriteString("    '\"status\":$status,\"method\":\"$request_method\",\"uri\":\"$uri\",'\n")
-	b.WriteString("    '\"probe\":$gl_probe_hit,\"limit\":\"$limit_req_status\"}';\n\n")
+	b.WriteString("    '{\"site\":\"$gl_site_id\",\"ip\":\"$remote_addr\",\"host\":\"$host\",\"port\":\"$server_port\",'\n")
+	b.WriteString("    '\"status\":$status,\"method\":\"$request_method\",\"uri_cat\":\"$gl_uri_cat\",'\n")
+	b.WriteString("    '\"probe\":$gl_site_probe,\"limit\":\"$limit_req_status\",\"time\":\"$time_iso8601\"}';\n")
 
-	b.WriteString("limit_conn_zone $binary_remote_addr zone=gl_conn:4m;\n")
-	b.WriteString("limit_req_status 429;\n")
-	b.WriteString("limit_conn_status 429;\n")
-
-	seenZones := make(map[string]bool)
+	wroteZones := false
+	seenReqZones := make(map[string]bool)
+	seenConnZones := make(map[string]bool)
 	for _, s := range sites {
-		if s.limitZone == "" || seenZones[s.limitZone] {
+		if s.limitReqZone == "" {
 			continue
 		}
-		seenZones[s.limitZone] = true
-		fmt.Fprintf(&b, "limit_req_zone $binary_remote_addr zone=%s:1m rate=%dr/s;\n", s.limitZone, s.limitRate)
-	}
-	return b.String()
-}
-
-func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string) string {
-	var b strings.Builder
-	b.WriteString("# Managed by GuardLab. Do not edit manually.\n")
-
-	fallbacks := make(map[fallbackKey]bool)
-	for _, s := range sites {
-		if !s.cfg.SNIFallback {
-			continue
+		if !wroteZones {
+			b.WriteByte('\n')
+			wroteZones = true
 		}
-		fallbacks[fallbackKey{bind: s.bind, port: s.cfg.ListenPort, tls: s.cfg.TLS}] = true
-		if s.cfg.ListenIP == "" && s.cfg.IPv6 {
-			fallbacks[fallbackKey{bind: "::", port: s.cfg.ListenPort, tls: s.cfg.TLS}] = true
+		if !seenReqZones[s.limitReqZone] {
+			seenReqZones[s.limitReqZone] = true
+			fmt.Fprintf(&b, "limit_req_zone $binary_remote_addr zone=%s:1m rate=%dr/s;\n", s.limitReqZone, s.limitRate)
+		}
+		if !seenConnZones[s.limitConnZone] {
+			seenConnZones[s.limitConnZone] = true
+			fmt.Fprintf(&b, "limit_conn_zone $binary_remote_addr zone=%s:1m;\n", s.limitConnZone)
 		}
 	}
 
-	keys := make([]fallbackKey, 0, len(fallbacks))
-	for k := range fallbacks {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].port != keys[j].port {
-			return keys[i].port < keys[j].port
-		}
-		if keys[i].bind != keys[j].bind {
-			return keys[i].bind < keys[j].bind
-		}
-		return !keys[i].tls && keys[j].tls
-	})
-
+	globalLinkageOn := linkageMode != "off"
 	syslogLine := fmt.Sprintf("syslog:server=unix:%s,tag=guardlab_sec,nohostname guardlab_sec if=$gl_sec_log;", sockPath)
 
-	for _, k := range keys {
+	for _, g := range groups {
+		if !g.SNIFallback {
+			continue
+		}
 		sslTok := ""
-		if k.tls {
+		if g.TLS {
 			sslTok = " ssl"
 		}
 		b.WriteString("\nserver {\n")
-		fmt.Fprintf(&b, "    listen %s%s default_server;\n", formatListenAddr(k.bind, k.port), sslTok)
+		fmt.Fprintf(&b, "    listen %s%s default_server;\n", formatListenAddr(g.Bind, g.Port), sslTok)
 		b.WriteString("    server_name _;\n")
-		if k.tls {
+		b.WriteString("    server_tokens off;\n")
+		if g.TLS {
+			b.WriteString("    access_log off;\n")
 			b.WriteString("    ssl_reject_handshake on;\n")
 		} else {
-			if linkageEnabled {
+			b.WriteString("    set $gl_site_id \"__fallback__\";\n")
+			b.WriteString("    set $gl_site_probe 0;\n")
+			if globalLinkageOn {
 				fmt.Fprintf(&b, "    access_log %s\n", syslogLine)
+			} else {
+				b.WriteString("    access_log off;\n")
 			}
 			b.WriteString("    return 444;\n")
 		}
@@ -601,11 +874,17 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 			sslTok = " ssl"
 		}
 		b.WriteString("\nserver {\n")
-		fmt.Fprintf(&b, "    listen %s%s;\n", formatListenAddr(s.cfg.ListenIP, s.cfg.ListenPort), sslTok)
+		fmt.Fprintf(&b, "    listen %s%s;\n", formatListenAddr(s.bind, s.cfg.ListenPort), sslTok)
 		if s.cfg.ListenIP == "" && s.cfg.IPv6 {
 			fmt.Fprintf(&b, "    listen [::]:%d%s;\n", s.cfg.ListenPort, sslTok)
 		}
 		fmt.Fprintf(&b, "    server_name %s;\n", strings.Join(s.cfg.Domains, " "))
+		b.WriteString("    server_tokens off;\n")
+
+		if s.limitReqZone != "" {
+			b.WriteString("    limit_req_status 429;\n")
+			b.WriteString("    limit_conn_status 429;\n")
+		}
 
 		if s.cfg.TLS {
 			fmt.Fprintf(&b, "    ssl_certificate %s;\n", s.cfg.CertPath)
@@ -651,8 +930,17 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 			}
 		}
 
-		if linkageEnabled {
+		fmt.Fprintf(&b, "    set $gl_site_id \"%s\";\n", s.cfg.ID)
+		if s.cfg.ProbeBlock {
+			b.WriteString("    set $gl_site_probe $gl_probe_hit;\n")
+		} else {
+			b.WriteString("    set $gl_site_probe 0;\n")
+		}
+
+		if globalLinkageOn && s.cfg.LinkageMode != "off" {
 			fmt.Fprintf(&b, "    access_log %s\n", syslogLine)
+		} else {
+			b.WriteString("    access_log off;\n")
 		}
 
 		if s.cfg.ProbeBlock {
@@ -663,16 +951,18 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 
 		fmt.Fprintf(&b, "    client_max_body_size %s;\n", s.maxBodySize)
 		b.WriteString("    location / {\n")
-		if s.limitZone != "" {
-			fmt.Fprintf(&b, "        limit_req zone=%s burst=%d nodelay;\n", s.limitZone, s.limitBurst)
-			fmt.Fprintf(&b, "        limit_conn gl_conn %d;\n", s.limitConn)
+		if s.limitReqZone != "" {
+			fmt.Fprintf(&b, "        limit_req zone=%s burst=%d nodelay;\n", s.limitReqZone, s.limitBurst)
+			fmt.Fprintf(&b, "        limit_conn %s %d;\n", s.limitConnZone, s.limitConn)
 		}
 		fmt.Fprintf(&b, "        proxy_pass %s;\n", s.cfg.Upstream)
 		b.WriteString("        proxy_set_header Host $http_host;\n")
 		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
-		b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
-		b.WriteString("        proxy_set_header X-Forwarded-Proto $scheme;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-For $remote_addr;\n")
 		b.WriteString("        proxy_set_header X-Forwarded-Host $http_host;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-Proto $scheme;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-Port $server_port;\n")
+		b.WriteString("        proxy_set_header Forwarded \"\";\n")
 		if s.cfg.WebSocket {
 			b.WriteString("        proxy_http_version 1.1;\n")
 			b.WriteString("        proxy_set_header Upgrade $http_upgrade;\n")
@@ -695,347 +985,200 @@ func renderSitesConf(sites []validatedSite, linkageEnabled bool, sockPath string
 	return b.String()
 }
 
-// RenderNginxUCI updates OpenWrt /etc/config/nginx so nginx._lan (and optional
-// _redirect2ssl) reflect entry while preserving config main global and unrelated sections.
-func RenderNginxUCI(entry config.LuciEntryConfig, origUCI string) (string, error) {
-	if err := config.ValidateLuciEntry(entry); err != nil {
-		return "", err
-	}
-	if entry.HTTPSEnabled {
-		if err := validateSafePath(entry.CertPath, "certificate"); err != nil {
-			return "", err
+func checkOwnershipAndLegacy(confDir string) error {
+	for _, legacyName := range []string{legacyHTTPConfName, legacySitesConfName} {
+		p := filepath.Join(confDir, legacyName)
+		_, err := os.Lstat(p)
+		if err == nil {
+			return &ValidationError{
+				Code:    CodeLegacyFilesPresent,
+				Message: "legacy GuardLab nginx files exist; remove them before V2 takeover",
+			}
 		}
-		if err := validateSafePath(entry.KeyPath, "key"); err != nil {
-			return "", err
+		if !errors.Is(err, os.ErrNotExist) {
+			return &ValidationError{
+				Code:    CodeLegacyFilesPresent,
+				Message: fmt.Sprintf("unable to inspect legacy nginx file %s: %v", legacyName, err),
+			}
 		}
 	}
 
-	normalized := strings.ReplaceAll(origUCI, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-
-	type uciSection struct {
-		kind  string
-		name  string
-		lines []string
-	}
-	var preamble []string
-	var sections []uciSection
-	var cur *uciSection
-
-	for _, line := range lines {
-		parts := tokenizeUCI(strings.TrimSpace(line))
-		if len(parts) >= 2 && parts[0] == "config" {
-			if cur != nil {
-				sections = append(sections, *cur)
-			}
-			name := ""
-			if len(parts) >= 3 {
-				name = parts[2]
-			}
-			cur = &uciSection{
-				kind:  parts[1],
-				name:  name,
-				lines: []string{line},
-			}
-			continue
+	managedPath := filepath.Join(confDir, ManagedConfName)
+	st, err := os.Lstat(managedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		if cur == nil {
-			preamble = append(preamble, line)
-		} else {
-			cur.lines = append(cur.lines, line)
+		return &ValidationError{
+			Code:    CodeUnmanagedFile,
+			Message: fmt.Sprintf("unable to inspect existing %s: %v", ManagedConfName, err),
 		}
 	}
-	if cur != nil {
-		sections = append(sections, *cur)
-	}
-
-	var lanExtras []string
-	for _, sec := range sections {
-		if sec.kind != "server" || sec.name != "_lan" {
-			continue
-		}
-		for _, line := range sec.lines[1:] {
-			parts := tokenizeUCI(strings.TrimSpace(line))
-			if len(parts) < 2 {
-				continue
-			}
-			key := parts[1]
-			val := ""
-			if len(parts) >= 3 {
-				val = parts[2]
-			}
-			switch key {
-			case "listen", "server_name", "uci_manage_ssl", "ssl_certificate", "ssl_certificate_key":
-				continue
-			case "include":
-				if val == "restrict_locally" || val == "conf.d/*.locations" {
-					continue
-				}
-			}
-			if !entry.HTTPSEnabled && (strings.HasPrefix(key, "ssl_certificate") || strings.HasPrefix(key, "ssl_session_")) {
-				continue
-			}
-			lanExtras = append(lanExtras, line)
+	if !st.Mode().IsRegular() {
+		return &ValidationError{
+			Code:    CodeUnmanagedFile,
+			Message: "existing guardlab.conf is not managed by GuardLab V2",
 		}
 	}
-
-	lanBlock := renderLanSection(entry, lanExtras)
-	wantRedirect := entry.RedirectHTTPS && entry.HTTPEnabled && entry.HTTPSEnabled
-	redirectBlock := ""
-	if wantRedirect {
-		redirectBlock = renderRedirectSection(entry)
-	}
-
-	var out []string
-	trimmedPreamble := trimTrailingBlanks(preamble)
-	if len(trimmedPreamble) > 0 {
-		out = append(out, strings.Join(trimmedPreamble, "\n"))
-	}
-
-	wroteLan := false
-	wroteRedirect := false
-	for _, sec := range sections {
-		if sec.kind == "server" && sec.name == "_lan" {
-			out = append(out, lanBlock)
-			wroteLan = true
-			if wantRedirect && !wroteRedirect {
-				out = append(out, redirectBlock)
-				wroteRedirect = true
-			}
-			continue
-		}
-		if sec.kind == "server" && sec.name == "_redirect2ssl" {
-			continue
-		}
-		trimmed := trimTrailingBlanks(sec.lines)
-		if len(trimmed) > 0 {
-			out = append(out, strings.Join(trimmed, "\n"))
+	data, err := os.ReadFile(managedPath)
+	if err != nil {
+		return &ValidationError{
+			Code:    CodeUnmanagedFile,
+			Message: fmt.Sprintf("unable to read existing %s: %v", ManagedConfName, err),
 		}
 	}
-	if !wroteLan {
-		out = append(out, lanBlock)
+	firstLine := string(data)
+	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+		firstLine = firstLine[:idx]
 	}
-	if wantRedirect && !wroteRedirect {
-		out = append(out, redirectBlock)
+	if firstLine != ManagedHeader {
+		return &ValidationError{
+			Code:    CodeUnmanagedFile,
+			Message: "existing guardlab.conf is not managed by GuardLab V2",
+		}
 	}
-
-	return strings.Join(out, "\n\n") + "\n", nil
+	return nil
 }
 
-func renderLanSection(entry config.LuciEntryConfig, extras []string) string {
-	var b strings.Builder
-	b.WriteString("config server '_lan'\n")
-	if entry.HTTPEnabled && !entry.RedirectHTTPS {
-		fmt.Fprintf(&b, "\tlist listen '%s default_server'\n", formatListenAddr(entry.ListenIP, entry.HTTPPort))
-		if entry.ListenIP == "" && entry.IPv6 {
-			fmt.Fprintf(&b, "\tlist listen '[::]:%d default_server'\n", entry.HTTPPort)
-		}
-	}
-	if entry.HTTPSEnabled {
-		fmt.Fprintf(&b, "\tlist listen '%s ssl default_server'\n", formatListenAddr(entry.ListenIP, entry.HTTPSPort))
-		if entry.ListenIP == "" && entry.IPv6 {
-			fmt.Fprintf(&b, "\tlist listen '[::]:%d ssl default_server'\n", entry.HTTPSPort)
-		}
-	}
-	b.WriteString("\tlist server_name '_lan'\n")
-	if entry.LanOnly {
-		b.WriteString("\tlist include 'restrict_locally'\n")
-	}
-	b.WriteString("\tlist include 'conf.d/*.locations'\n")
-	if entry.HTTPSEnabled {
-		fmt.Fprintf(&b, "\toption ssl_certificate '%s'\n", entry.CertPath)
-		fmt.Fprintf(&b, "\toption ssl_certificate_key '%s'\n", entry.KeyPath)
-	}
-	for _, line := range extras {
-		b.WriteString(line)
-		b.WriteByte('\n')
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-func renderRedirectSection(entry config.LuciEntryConfig) string {
-	var b strings.Builder
-	b.WriteString("config server '_redirect2ssl'\n")
-	fmt.Fprintf(&b, "\tlist listen '%s'\n", formatListenAddr(entry.ListenIP, entry.HTTPPort))
-	if entry.ListenIP == "" && entry.IPv6 {
-		fmt.Fprintf(&b, "\tlist listen '[::]:%d'\n", entry.HTTPPort)
-	}
-	b.WriteString("\toption server_name '_redirect2ssl'\n")
-	if entry.HTTPSPort == 443 {
-		b.WriteString("\toption return '302 https://$host$request_uri'\n")
-	} else {
-		fmt.Fprintf(&b, "\toption return '302 https://$host:%d$request_uri'\n", entry.HTTPSPort)
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-// ApplySites validates, atomically writes guardlab-http.conf and guardlab-sites.conf,
-// runs nginx -t, and rolls back on failure. Under BootSafe, failures record LastError
+// ApplySites validates, verifies V2 ownership and absence of legacy files,
+// stages .guardlab.conf.cand, backs up the prior guardlab.conf outside *.conf,
+// atomically publishes guardlab.conf, runs nginx -t, reload, and VerifyApplied,
+// and restores (re-running nginx -t and reload) on any post-publish failure.
+// Under BootSafe, failures record LastError (preserving backup on RESTORE_FAILED)
 // and return nil so boot and firewall reloads are not blocked.
 func ApplySites(cfg config.Config, luci config.LuciEntryConfig, opts ApplyOptions) error {
-	files, err := ValidateAndRender(cfg, luci, opts.SockPath, opts.ValidateCert)
-	if err != nil {
-		writeLastError(opts.ErrorPath, "validate", err.Error())
+	failBeforePublish := func(stage string, err error) error {
+		writeLastError(opts.ErrorPath, stage, err.Error())
 		if opts.BootSafe {
 			return nil
 		}
 		return err
+	}
+
+	res, err := ValidateAndRender(cfg, luci, opts.SockPath, opts.ValidateCert)
+	if err != nil {
+		return failBeforePublish("validate", err)
+	}
+
+	if opts.ConfDir == "" {
+		return failBeforePublish("write", &ValidationError{
+			Code:    CodeInvalidPath,
+			Field:   "conf_dir",
+			Message: "conf_dir is empty",
+		})
+	}
+
+	if err := checkOwnershipAndLegacy(opts.ConfDir); err != nil {
+		return failBeforePublish("ownership", err)
 	}
 
 	if err := os.MkdirAll(opts.ConfDir, 0o755); err != nil {
-		writeLastError(opts.ErrorPath, "write", err.Error())
-		if opts.BootSafe {
-			return nil
-		}
-		return err
+		return failBeforePublish("write", err)
 	}
 
-	httpPath := filepath.Join(opts.ConfDir, httpConfName)
-	sitesPath := filepath.Join(opts.ConfDir, sitesConfName)
+	dstPath := filepath.Join(opts.ConfDir, ManagedConfName)
+	candPath := filepath.Join(opts.ConfDir, candidateConfName)
+	defer func() {
+		_ = os.Remove(candPath)
+	}()
 
-	backups, err := backupFiles([]string{httpPath, sitesPath}, opts.BackupDir)
+	if err := writeCandidateFile(candPath, []byte(res.Conf), 0o644); err != nil {
+		return failBeforePublish("write", err)
+	}
+
+	backup, err := backupManagedFile(dstPath, opts.BackupDir)
 	if err != nil {
-		writeLastError(opts.ErrorPath, "backup", err.Error())
-		if opts.BootSafe {
-			return nil
-		}
-		return err
+		return failBeforePublish("backup", err)
 	}
 
-	if err := atomicWriteFile(httpPath, []byte(files.HTTPConf), 0o644); err != nil {
-		restoreBackups(backups)
-		writeLastError(opts.ErrorPath, "write", err.Error())
-		if opts.BootSafe {
-			return nil
-		}
-		return err
-	}
-	if err := atomicWriteFile(sitesPath, []byte(files.SitesConf), 0o644); err != nil {
-		restoreBackups(backups)
-		writeLastError(opts.ErrorPath, "write", err.Error())
-		if opts.BootSafe {
-			return nil
-		}
-		return err
+	if err := os.Rename(candPath, dstPath); err != nil {
+		return failBeforePublish("write", err)
 	}
 
 	runTest := opts.RunTest
 	if runTest == nil {
 		runTest = defaultRunTest
 	}
-	if err := runTest(defaultNginxConfPath); err != nil {
-		restoreBackups(backups)
-		writeLastError(opts.ErrorPath, "test", err.Error())
-		if opts.BootSafe {
-			return nil
-		}
-		return fmt.Errorf("nginx config test failed (rolled back): %w", err)
-	}
 
-	clearLastError(opts.ErrorPath)
-	if opts.RunReload != nil {
-		if err := opts.RunReload(); err != nil {
-			restoreBackups(backups)
-			writeLastError(opts.ErrorPath, "reload", err.Error())
+	rollback := func(stage, code string, cause error) error {
+		if rErr := restoreManagedFile(backup); rErr != nil {
+			err := &ValidationError{
+				Code:    CodeRestoreFailed,
+				Message: fmt.Sprintf("after %s failure (%v), restoring %s failed: %v", stage, cause, ManagedConfName, rErr),
+			}
+			writeLastError(opts.ErrorPath, "restore", err.Error())
 			if opts.BootSafe {
 				return nil
 			}
-			return fmt.Errorf("nginx reload failed (rolled back): %w", err)
-		}
-	}
-	return nil
-}
-
-// ApplyLuciEntry validates port isolation and certificate pair, atomically updates
-// /etc/config/nginx, regenerates uci.conf via RunInitLan, runs nginx -t, and rolls
-// back /etc/config/nginx (re-running RunInitLan) on failure.
-func ApplyLuciEntry(entry config.LuciEntryConfig, sites []config.SiteConfig, opts ApplyOptions) error {
-	if err := config.ValidateLuciEntry(entry); err != nil {
-		return err
-	}
-	for _, s := range sites {
-		if !s.Enabled {
-			continue
-		}
-		if entry.HTTPEnabled && s.ListenPort == entry.HTTPPort {
-			return fmt.Errorf("LuCI HTTP port %d conflicts with enabled site %q", entry.HTTPPort, s.ID)
-		}
-		if entry.HTTPSEnabled && s.ListenPort == entry.HTTPSPort {
-			return fmt.Errorf("LuCI HTTPS port %d conflicts with enabled site %q", entry.HTTPSPort, s.ID)
-		}
-	}
-
-	validateCert := opts.ValidateCert
-	if validateCert == nil {
-		validateCert = defaultValidateCert
-	}
-	if entry.HTTPSEnabled {
-		if err := validateSafePath(entry.CertPath, "certificate"); err != nil {
 			return err
 		}
-		if err := validateSafePath(entry.KeyPath, "key"); err != nil {
+		if rtErr := runTest(defaultNginxConfPath); rtErr != nil {
+			err := &ValidationError{
+				Code:    CodeRestoreFailed,
+				Message: fmt.Sprintf("after %s failure (%v), restore nginx test failed: %v", stage, cause, rtErr),
+			}
+			writeLastError(opts.ErrorPath, "restore", err.Error())
+			if opts.BootSafe {
+				return nil
+			}
 			return err
 		}
-		if err := validateCert(entry.CertPath, entry.KeyPath); err != nil {
-			return fmt.Errorf("TLS certificate validation failed: %w", err)
+		if opts.RunReload != nil {
+			if rrErr := opts.RunReload(); rrErr != nil {
+				err := &ValidationError{
+					Code:    CodeRestoreFailed,
+					Message: fmt.Sprintf("after %s failure (%v), restore nginx reload failed: %v", stage, cause, rrErr),
+				}
+				writeLastError(opts.ErrorPath, "restore", err.Error())
+				if opts.BootSafe {
+					return nil
+				}
+				return err
+			}
 		}
-	}
 
-	origBytes, err := os.ReadFile(opts.NginxUCIPath)
-	if err != nil {
-		return fmt.Errorf("read nginx UCI: %w", err)
-	}
-	st, err := os.Stat(opts.NginxUCIPath)
-	if err != nil {
-		return fmt.Errorf("stat nginx UCI: %w", err)
-	}
-	perm := st.Mode().Perm()
-
-	rendered, err := RenderNginxUCI(entry, string(origBytes))
-	if err != nil {
+		err := &ValidationError{
+			Code:    code,
+			Message: fmt.Sprintf("%s (rolled back): %v", stageFailurePrefix(stage), cause),
+		}
+		writeLastError(opts.ErrorPath, stage, cause.Error())
+		if opts.BootSafe {
+			return nil
+		}
 		return err
 	}
 
-	backups, err := backupFiles([]string{opts.NginxUCIPath}, opts.BackupDir)
-	if err != nil {
-		return fmt.Errorf("backup nginx UCI: %w", err)
-	}
-
-	rollback := func() {
-		restoreBackups(backups)
-		if opts.RunInitLan != nil {
-			_ = opts.RunInitLan()
-		}
-	}
-
-	if err := atomicWriteFile(opts.NginxUCIPath, []byte(rendered), perm); err != nil {
-		restoreBackups(backups)
-		return fmt.Errorf("write nginx UCI: %w", err)
-	}
-
-	if opts.RunInitLan != nil {
-		if err := opts.RunInitLan(); err != nil {
-			rollback()
-			return fmt.Errorf("nginx init_lan failed (rolled back): %w", err)
-		}
-	}
-
-	runTest := opts.RunTest
-	if runTest == nil {
-		runTest = defaultRunTest
-	}
 	if err := runTest(defaultNginxConfPath); err != nil {
-		rollback()
-		return fmt.Errorf("nginx config test failed (rolled back): %w", err)
+		return rollback("test", CodeTestFailed, err)
 	}
 
 	if opts.RunReload != nil {
 		if err := opts.RunReload(); err != nil {
-			rollback()
-			return fmt.Errorf("nginx reload failed (rolled back): %w", err)
+			return rollback("reload", CodeReloadFailed, err)
 		}
 	}
+
+	if opts.VerifyApplied != nil {
+		if err := opts.VerifyApplied(res); err != nil {
+			return rollback("verify", CodeVerifyFailed, err)
+		}
+	}
+
+	clearLastError(opts.ErrorPath)
 	return nil
+}
+
+func stageFailurePrefix(stage string) string {
+	switch stage {
+	case "test":
+		return "nginx config test failed"
+	case "reload":
+		return "nginx reload failed"
+	case "verify":
+		return "post-reload verification failed"
+	default:
+		return stage + " failed"
+	}
 }
 
 // ReadLastError loads a persisted LastError JSON file, returning nil if missing or invalid.
@@ -1083,55 +1226,85 @@ func clearLastError(p string) {
 	_ = os.Remove(p)
 }
 
-func backupFiles(paths []string, backupDir string) ([]fileBackup, error) {
-	if backupDir != "" {
-		if err := os.MkdirAll(backupDir, 0o700); err != nil {
-			return nil, err
-		}
+func writeCandidateFile(candPath string, data []byte, perm os.FileMode) error {
+	if err := os.Remove(candPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	out := make([]fileBackup, 0, len(paths))
-	for _, p := range paths {
-		fb := fileBackup{path: p, perm: 0o644}
-		st, err := os.Stat(p)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				out = append(out, fb)
-				continue
-			}
-			return nil, err
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		fb.existed = true
-		fb.perm = st.Mode().Perm()
-		fb.data = data
-		if backupDir != "" {
-			fb.bakPath = filepath.Join(backupDir, filepath.Base(p))
-			if err := atomicWriteFile(fb.bakPath, data, fb.perm); err != nil {
-				return nil, err
-			}
-		}
-		out = append(out, fb)
+	f, err := os.OpenFile(candPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+	if err != nil {
+		return err
 	}
-	return out, nil
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(candPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-func restoreBackups(backups []fileBackup) {
-	for _, fb := range backups {
-		if !fb.existed {
-			_ = os.Remove(fb.path)
-			continue
+func backupManagedFile(srcPath, backupDir string) (fileBackup, error) {
+	fb := fileBackup{path: srcPath, perm: 0o644}
+	if backupDir != "" {
+		if err := os.MkdirAll(backupDir, 0o700); err != nil {
+			return fb, err
 		}
-		data := fb.data
-		if fb.bakPath != "" {
-			if b, err := os.ReadFile(fb.bakPath); err == nil {
-				data = b
-			}
-		}
-		_ = atomicWriteFile(fb.path, data, fb.perm)
 	}
+	st, err := os.Stat(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fb, nil
+		}
+		return fb, err
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return fb, err
+	}
+	fb.existed = true
+	fb.perm = st.Mode().Perm()
+	fb.data = data
+	if backupDir != "" {
+		fb.bakPath = filepath.Join(backupDir, backupConfName)
+		if err := atomicWriteFile(fb.bakPath, data, fb.perm); err != nil {
+			return fb, err
+		}
+	}
+	return fb, nil
+}
+
+func restoreManagedFile(fb fileBackup) error {
+	if !fb.existed {
+		if err := os.Remove(fb.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	data := fb.data
+	if fb.bakPath != "" {
+		if b, err := os.ReadFile(fb.bakPath); err == nil {
+			data = b
+		} else if data == nil {
+			return err
+		}
+	}
+	return atomicWriteFile(fb.path, data, fb.perm)
 }
 
 func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
@@ -1154,6 +1327,10 @@ func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -1162,56 +1339,4 @@ func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func trimTrailingBlanks(lines []string) []string {
-	end := len(lines)
-	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
-		end--
-	}
-	return lines[:end]
-}
-
-func tokenizeUCI(line string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote byte
-	inTok := false
-
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			} else if c == '\\' && quote == '"' && i+1 < len(line) {
-				i++
-				cur.WriteByte(line[i])
-			} else {
-				cur.WriteByte(c)
-			}
-			continue
-		}
-		if c == '#' {
-			break
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-			inTok = true
-			continue
-		}
-		if c == ' ' || c == '\t' {
-			if inTok {
-				out = append(out, cur.String())
-				cur.Reset()
-				inTok = false
-			}
-			continue
-		}
-		cur.WriteByte(c)
-		inTok = true
-	}
-	if inTok {
-		out = append(out, cur.String())
-	}
-	return out
 }
