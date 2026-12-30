@@ -1,0 +1,93 @@
+name: CI Checks
+
+on:
+  push:
+    branches-ignore:
+      - 'release/**'
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+
+      - name: Run Go tests and vet
+        working-directory: go
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
+
+      - name: Run offline syntax and encoding checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./scripts/mkapk.go
+          sh -n rootfs/etc/init.d/guardlab
+          sh -n rootfs/etc/hotplug.d/iface/96-guardlab
+          sh -n rootfs/etc/uci-defaults/99-guardlab-init
+          sh -n scripts/build-apk.sh
+          TMP_JS_LIST="$(mktemp)"
+          trap 'rm -f "$TMP_JS_LIST"' EXIT
+          find rootfs/www/luci-static/resources -type f -name '*.js' | sort > "$TMP_JS_LIST"
+          test -s "$TMP_JS_LIST"
+          while IFS= read -r js_file; do
+            node --check "$js_file"
+          done < "$TMP_JS_LIST"
+          python3 -m json.tool rootfs/usr/share/luci/menu.d/luci-app-guardlab.json >/dev/null
+          python3 -m json.tool rootfs/usr/share/rpcd/acl.d/luci-app-guardlab.json >/dev/null
+          python3 - <<'PY'
+          import pathlib, sys
+
+          bad = []
+          for root in ("rootfs", "scripts"):
+              for p in sorted(pathlib.Path(root).rglob("*")):
+                  if not p.is_file():
+                      continue
+                  data = p.read_bytes()
+                  if data.startswith(b"\xef\xbb\xbf"):
+                      bad.append(f"{p}: UTF-8 BOM found")
+                      continue
+                  try:
+                      data.decode("utf-8")
+                  except UnicodeDecodeError as exc:
+                      bad.append(f"{p}: invalid UTF-8 ({exc})")
+                      continue
+                  if b"\r" in data:
+                      bad.append(f"{p}: CR/CRLF found")
+
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
+          git diff --check
+
+      - name: Dry-build linux/amd64 binary and APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/build-apk.sh
+          sha256sum build/*.apk

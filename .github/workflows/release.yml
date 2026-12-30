@@ -40,7 +40,7 @@ jobs:
       - name: Run Go tests and vet
         working-directory: go
         run: |
-          go test -v ./...
+          go test -race -count=1 ./...
           go vet ./...
 
       - name: Run offline syntax checks
@@ -52,9 +52,40 @@ jobs:
           sh -n rootfs/etc/hotplug.d/iface/96-guardlab
           sh -n rootfs/etc/uci-defaults/99-guardlab-init
           sh -n scripts/build-apk.sh
-          node --check rootfs/www/luci-static/resources/view/guardlab/main.js
+          TMP_JS_LIST="$(mktemp)"
+          trap 'rm -f "$TMP_JS_LIST"' EXIT
+          find rootfs/www/luci-static/resources -type f -name '*.js' | sort > "$TMP_JS_LIST"
+          test -s "$TMP_JS_LIST"
+          while IFS= read -r js_file; do
+            node --check "$js_file"
+          done < "$TMP_JS_LIST"
           python3 -m json.tool rootfs/usr/share/luci/menu.d/luci-app-guardlab.json >/dev/null
           python3 -m json.tool rootfs/usr/share/rpcd/acl.d/luci-app-guardlab.json >/dev/null
+          python3 - <<'PY'
+          import pathlib, sys
+
+          bad = []
+          for root in ("rootfs", "scripts"):
+              for p in sorted(pathlib.Path(root).rglob("*")):
+                  if not p.is_file():
+                      continue
+                  data = p.read_bytes()
+                  if data.startswith(b"\xef\xbb\xbf"):
+                      bad.append(f"{p}: UTF-8 BOM found")
+                      continue
+                  try:
+                      data.decode("utf-8")
+                  except UnicodeDecodeError as exc:
+                      bad.append(f"{p}: invalid UTF-8 ({exc})")
+                      continue
+                  if b"\r" in data:
+                      bad.append(f"{p}: CR/CRLF found")
+
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
+          git diff --check
 
       - name: Resolve version and channel
         id: meta

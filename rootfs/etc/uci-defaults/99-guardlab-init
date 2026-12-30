@@ -1,4 +1,14 @@
 #!/bin/sh
+
 mkdir -p /etc/guardlab/feeds /var/run/guardlab
-[ -x /etc/init.d/guardlab ] && /etc/init.d/guardlab enable >/dev/null 2>&1 || true
+
+if uci -q get guardlab.linkage.enabled >/dev/null 2>&1; then
+	logger -t guardlab -p user.warn "legacy guardlab.linkage.enabled detected; V2 will not migrate or overwrite"
+	exit 0
+fi
+
+if uci -q get guardlab.main >/dev/null 2>&1; then
+	[ -x /etc/init.d/guardlab ] && /etc/init.d/guardlab enable >/dev/null 2>&1 || true
+fi
+
 exit 0

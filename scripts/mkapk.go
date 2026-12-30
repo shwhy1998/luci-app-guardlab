@@ -26,16 +26,33 @@ var execPaths = map[string]bool{
 	"usr/bin/guardlab-ctl":              true,
 }
 
+// Keep the generated job pattern aligned with managedCronLine in guardlab-ctl.
+// sed succeeds with empty output when the last managed line is removed.
+const removeCronJob = `(
+	cron=/etc/crontabs/root
+	[ ! -L "$cron" ] || exit 1
+	[ -e "$cron" ] || exit 0
+	[ -f "$cron" ] || exit 1
+	job='^(0|15) ([0-9]|1[0-9]|2[0-3]) [*] [*] [*] /usr/bin/guardlab-ctl sync >/dev/null 2>&1 # guardlab-auto-update'"$(printf '\r')"'?$'
+	grep -Eq "$job" "$cron" || { [ "$?" -eq 1 ] && exit 0; exit 1; }
+	tmp=$(mktemp "${cron%/*}/.guardlab-cron.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	cp -p "$cron" "$tmp" &&
+		sed -E -i "\%$job%d" "$tmp" &&
+		mv -f "$tmp" "$cron" || exit 1
+	/etc/init.d/cron reload >/dev/null 2>&1 || echo 'WARNING: cron reload failed during GuardLab uninstall' >&2
+) || echo 'WARNING: could not remove GuardLab cron job' >&2`
+
 func main() {
 	var (
 		stageDir = flag.String("stage", "", "staged rootfs directory")
 		outPath  = flag.String("out", "", "output .apk path")
 		pkgName  = flag.String("name", "luci-app-guardlab", "package name")
-		pkgVer   = flag.String("version", "0.1.4-r1", "package version")
+		pkgVer   = flag.String("version", "2.0.0-r1", "package version")
 		pkgArch  = flag.String("arch", "x86_64", "package architecture")
-		pkgDesc  = flag.String("desc", "Lightweight OpenWrt 25.12 LuCI WAN inbound nftables firewall", "package description")
+		pkgDesc  = flag.String("desc", "OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard", "package description")
 		pkgLic   = flag.String("license", "MIT", "package license")
-		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle", "space-separated dependencies")
+		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle nftables-json nginx", "space-separated dependencies")
 	)
 	flag.Parse()
 
@@ -77,8 +94,23 @@ func main() {
 		"rm -f /tmp/luci-indexcache*",
 		"rm -rf /tmp/luci-modulecache/",
 		"/etc/init.d/rpcd restart >/dev/null 2>&1 || true",
-		"if [ \"$(uci -q get guardlab.main.enabled)\" = \"1\" ] && [ -x /etc/init.d/guardlab ]; then",
-		"\t/etc/init.d/guardlab reload >/dev/null || echo 'WARNING: GuardLab reload failed. Check guardlab-ctl status and retry /etc/init.d/guardlab reload.' >&2",
+		"if uci -q get guardlab.linkage.enabled >/dev/null 2>&1; then",
+		"\techo 'WARNING: legacy guardlab.linkage.enabled detected; GuardLab V2 will not auto-reload or overwrite your config. Please migrate to V2 config manually.' >&2",
+		"elif uci -q get guardlab.main >/dev/null 2>&1 && [ -x /etc/init.d/guardlab ]; then",
+		"\t_gl_reload=0",
+		"\t[ \"$(uci -q get guardlab.main.enabled 2>/dev/null)\" = \"1\" ] && _gl_reload=1",
+		"\t_gl_lmode=\"$(uci -q get guardlab.linkage.mode 2>/dev/null || true)\"",
+		"\tif [ -n \"$_gl_lmode\" ] && [ \"$_gl_lmode\" != \"off\" ]; then",
+		"\t\t_gl_reload=1",
+		"\tfi",
+		"\tif [ \"$_gl_reload\" = \"0\" ]; then",
+		"\t\tfor _gl_sec in $(uci -q show guardlab 2>/dev/null | sed -n \"s/^guardlab\\.\\([^.=]*\\)=site$/\\1/p\"); do",
+		"\t\t\t[ \"$(uci -q get \"guardlab.${_gl_sec}.enabled\" 2>/dev/null)\" = \"1\" ] && _gl_reload=1 && break",
+		"\t\tdone",
+		"\tfi",
+		"\tif [ \"$_gl_reload\" = \"1\" ]; then",
+		"\t\t/etc/init.d/guardlab reload >/dev/null || echo 'WARNING: GuardLab reload failed. Check guardlab-ctl status and retry /etc/init.d/guardlab reload.' >&2",
+		"\tfi",
 		"fi",
 		"exit 0",
 		"",
@@ -86,13 +118,35 @@ func main() {
 
 	preDeinstall := strings.Join([]string{
 		"#!/bin/sh",
+		"if [ -x /usr/bin/guardlab-ctl ]; then",
+		"\t/usr/bin/guardlab-ctl entry-recover >/dev/null 2>&1 || true",
+		"fi",
 		"if [ -x /etc/init.d/guardlab ]; then",
 		"\t/etc/init.d/guardlab stop >/dev/null 2>&1 || true",
 		"\t/etc/init.d/guardlab disable >/dev/null 2>&1 || true",
 		"fi",
-		"if [ -f /etc/crontabs/root ] && grep -qF '# guardlab-auto-update' /etc/crontabs/root 2>/dev/null; then",
-		"\tgrep -vF '# guardlab-auto-update' /etc/crontabs/root > /tmp/guardlab.cron.rm.$$ 2>/dev/null || : > /tmp/guardlab.cron.rm.$$",
-		"\tmv -f /tmp/guardlab.cron.rm.$$ /etc/crontabs/root && /etc/init.d/cron reload >/dev/null 2>&1 || true",
+		removeCronJob,
+		"_gl_nginx_removed=0",
+		"if [ -f /etc/nginx/conf.d/guardlab.conf ]; then",
+		"\t_gl_hdr=\"\"",
+		"\tIFS= read -r _gl_hdr < /etc/nginx/conf.d/guardlab.conf || true",
+		"\tif [ \"$_gl_hdr\" = \"# Managed by GuardLab V2. Do not edit manually.\" ]; then",
+		"\t\trm -f /etc/nginx/conf.d/guardlab.conf",
+		"\t\t_gl_nginx_removed=1",
+		"\tfi",
+		"fi",
+		"if [ -f /etc/nginx/conf.d/guardlab-entry.locations ]; then",
+		"\t_gl_hdr=\"\"",
+		"\tIFS= read -r _gl_hdr < /etc/nginx/conf.d/guardlab-entry.locations || true",
+		"\tcase \"$_gl_hdr\" in",
+		"\t\t\"# Managed by GuardLab V2.\"*)",
+		"\t\t\trm -f /etc/nginx/conf.d/guardlab-entry.locations",
+		"\t\t\t_gl_nginx_removed=1",
+		"\t\t\t;;",
+		"\tesac",
+		"fi",
+		"if [ \"$_gl_nginx_removed\" = \"1\" ]; then",
+		"\tnginx -t -c /etc/nginx/uci.conf -g \"daemon off;\" >/dev/null 2>&1 && /etc/init.d/nginx reload >/dev/null 2>&1 || echo 'WARNING: nginx check/reload failed during GuardLab uninstall' >&2",
 		"fi",
 		"exit 0",
 		"",

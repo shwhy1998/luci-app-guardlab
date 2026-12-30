@@ -1,107 +1,335 @@
 package nft
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"guardlab/internal/config"
 )
 
+const defaultTableName = "guardlab"
+
+var safeTableNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,31}$`)
+var geoRuleSetNameRe = regexp.MustCompile(`^gr_[A-Za-z0-9_]{1,32}_v[46]$`)
+
+// ErrInsufficientMemory is returned when available system memory is below the
+// estimated incremental budget required for an atomic nftables replacement.
+var ErrInsufficientMemory = errors.New("insufficient memory for nftables update")
+
+// RenderInput holds the full firewall state needed to render an atomic
+// nftables update script.
+//
+// When Config.GeoIPMode is "allow" or "block", GeoV4Active and GeoV6Active
+// independently control whether the GeoIP rule is emitted for each address
+// family. Callers with incomplete "allow" sets MUST leave the corresponding
+// family flag false so an empty `!= @geo_v4/v6` rule never breaks connectivity.
 type RenderInput struct {
-	Config      config.Config
-	WanIfaces   []string
-	AllowV4     []netip.Prefix
-	AllowV6     []netip.Prefix
-	BlockV4     []netip.Prefix
-	BlockV6     []netip.Prefix
-	FeedV4      []netip.Prefix
-	FeedV6      []netip.Prefix
-	GeoV4       []netip.Prefix
-	GeoV6       []netip.Prefix
-	DynamicV4   []DynamicEntry
-	DynamicV6   []DynamicEntry
+	Config             config.Config
+	WanIfaces          []string
+	AllowV4            []netip.Prefix
+	AllowV6            []netip.Prefix
+	BlockV4            []netip.Prefix
+	BlockV6            []netip.Prefix
+	FeedV4             []netip.Prefix
+	FeedV6             []netip.Prefix
+	GeoV4              []netip.Prefix
+	GeoV6              []netip.Prefix
+	GeoV4Active        bool
+	GeoV6Active        bool
+	GeoRules           []GeoRuleRender
+	DynamicV4          []DynamicEntry
+	DynamicV6          []DynamicEntry
+	NginxBanV4         []DynamicEntry
+	NginxBanV6         []DynamicEntry
+	AutoExemptTCPPorts []string
+}
+
+// GeoRuleRender holds a resolved per-port GeoIP rule for nftables rendering.
+type GeoRuleRender struct {
+	ID       string
+	Mode     string // "allow" | "block"
+	TCPPorts []string
+	UDPPorts []string
+	V4       []netip.Prefix
+	V6       []netip.Prefix
+	V4Active bool
+	V6Active bool
+}
+
+// GeoRuleSetNames returns the deterministic nftables set names for a per-port GeoIP rule.
+func GeoRuleSetNames(id string) (v4Set, v6Set string) {
+	return "gr_" + id + "_v4", "gr_" + id + "_v6"
 }
 
 type DynamicEntry struct {
 	IP         string `json:"ip"`
 	Family     string `json:"family"`
 	Country    string `json:"country,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Site       string `json:"site,omitempty"`
+	Port       int    `json:"port,omitempty"`
 	ExpiresSec int64  `json:"expires_sec"`
 }
 
-const DefaultSetChunkSize = 2500
-
-// ApplyPlan splits a large ruleset into low-memory nftables transactions:
-//   - CheckScript: full skeleton + chains without bulky interval/dynamic elements (for fast `nft -c -f`)
-//   - SetupScript: recreates table, counters, and empty sets without attaching hooks yet
-//   - ElementChunks: bounded `add element` batches so kernel slab never spikes during commit
-//   - ChainsScript: attaches chains & hooks only after all sets are 100% populated
-type ApplyPlan struct {
-	CheckScript   string
-	SetupScript   string
-	ElementChunks []string
-	ChainsScript  string
+// UpdateOptions customizes atomic nftables rendering and incremental reloads.
+type UpdateOptions struct {
+	// TableName overrides the nftables inet table name (defaults to "guardlab").
+	TableName string
+	// Hookless omits `type filter hook ...` from base chains for safe kernel syntax probing.
+	Hookless bool
+	// SkipFlushSets skips unchanged static sets except active GeoIP allow sets.
+	SkipFlushSets map[string]bool
+	// PreviousSetHashes identifies sets owned by the last successful apply.
+	PreviousSetHashes map[string]string
+	// ExistingTable prevents re-seeding dynamic sets when the in-kernel table already exists.
+	ExistingTable bool
 }
 
+type staticSetSpec struct {
+	name         string
+	typ          string
+	PREFIX       []netip.Prefix
+	forceRefresh bool
+}
+
+func (s staticSetSpec) needsRefresh(opts UpdateOptions) bool {
+	// A cached hash cannot prove the kernel set still exists and is populated.
+	// Every inverted GeoIP match must get its data in the same transaction.
+	return s.forceRefresh || !opts.SkipFlushSets[s.name]
+}
+
+func staticSetsForInput(in RenderInput) []staticSetSpec {
+	specs := []staticSetSpec{
+		{name: "allow_v4", typ: "ipv4_addr", PREFIX: in.AllowV4},
+		{name: "allow_v6", typ: "ipv6_addr", PREFIX: in.AllowV6},
+		{name: "block_v4", typ: "ipv4_addr", PREFIX: in.BlockV4},
+		{name: "block_v6", typ: "ipv6_addr", PREFIX: in.BlockV6},
+		{name: "feed_v4", typ: "ipv4_addr", PREFIX: in.FeedV4},
+		{name: "feed_v6", typ: "ipv6_addr", PREFIX: in.FeedV6},
+		{name: "geo_v4", typ: "ipv4_addr", PREFIX: in.GeoV4, forceRefresh: in.Config.GeoIPMode == "allow" && in.GeoV4Active},
+		{name: "geo_v6", typ: "ipv6_addr", PREFIX: in.GeoV6, forceRefresh: in.Config.GeoIPMode == "allow" && in.GeoV6Active},
+	}
+	for _, r := range in.GeoRules {
+		v4Name, v6Name := GeoRuleSetNames(r.ID)
+		specs = append(specs,
+			staticSetSpec{name: v4Name, typ: "ipv4_addr", PREFIX: r.V4, forceRefresh: r.Mode == "allow" && r.V4Active},
+			staticSetSpec{name: v6Name, typ: "ipv6_addr", PREFIX: r.V6, forceRefresh: r.Mode == "allow" && r.V6Active},
+		)
+	}
+	return specs
+}
+
+// SetHash computes a deterministic SHA256 hex digest over sorted prefix strings.
+func SetHash(prefixes []netip.Prefix) string {
+	strs := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		strs[i] = p.String()
+	}
+	sort.Strings(strs)
+
+	h := sha256.New()
+	for _, s := range strs {
+		h.Write([]byte(s))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CheckMemoryBudget verifies that available memory covers the estimated
+// incremental kernel overhead for loading prefixCount prefixes.
+func CheckMemoryBudget(prefixCount int, readMemAvailableKB func() (uint64, error)) error {
+	if prefixCount < 0 {
+		prefixCount = 0
+	}
+	need := uint64(prefixCount)*1024 + 32*1024*1024
+	const minNeed = 64 * 1024 * 1024
+	if need < minNeed {
+		need = minNeed
+	}
+
+	reader := readMemAvailableKB
+	if reader == nil {
+		reader = readProcMemAvailableKB
+	}
+	availKB, err := reader()
+	if err != nil {
+		return err
+	}
+	var availBytes uint64
+	if availKB > math.MaxUint64/1024 {
+		availBytes = math.MaxUint64
+	} else {
+		availBytes = availKB * 1024
+	}
+	if availBytes < need {
+		return fmt.Errorf("%w: need %d MiB, available %d MiB", ErrInsufficientMemory, need/(1024*1024), availBytes/(1024*1024))
+	}
+	return nil
+}
+
+func readProcMemAvailableKB() (uint64, error) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "MemAvailable:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "MemAvailable:"))
+		if len(fields) == 0 {
+			break
+		}
+		kb, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse MemAvailable: %w", err)
+		}
+		return kb, nil
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, errors.New("MemAvailable not found in /proc/meminfo")
+}
+
+// Render renders a full single-transaction atomic nftables script using default options.
 func Render(in RenderInput) (string, error) {
+	return RenderAtomicUpdate(in, UpdateOptions{})
+}
+
+// RenderAtomicUpdate renders an in-place single-transaction nftables replacement script.
+// It never emits `delete table` and preserves dynamic sets across updates.
+func RenderAtomicUpdate(in RenderInput, opts UpdateOptions) (string, error) {
+	tableName, err := resolveTableName(opts.TableName)
+	if err != nil {
+		return "", err
+	}
 	if err := validateRenderInput(in); err != nil {
 		return "", err
 	}
+
 	var b strings.Builder
-	writeTableResetHeader(&b, "# Generated by guardlab-ctl — WAN inbound firewall")
-	writeCountersAndSets(&b, in, true, true)
-	writeChains(&b, in)
-	b.WriteString("}\n")
+	b.WriteString("# Generated by guardlab-ctl — atomic in-place nftables update\n")
+	fmt.Fprintf(&b, "table inet %s {\n", tableName)
+	writeAtomicDeclarations(&b, in, opts.Hookless)
+	b.WriteString("}\n\n")
+
+	sets := staticSetsForInput(in)
+	for _, spec := range sets {
+		if !spec.needsRefresh(opts) {
+			continue
+		}
+		fmt.Fprintf(&b, "flush set inet %s %s\n", tableName, spec.name)
+		if len(spec.PREFIX) > 0 {
+			writeAddIntervalElements(&b, tableName, spec.name, spec.PREFIX)
+		}
+	}
+
+	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
+	if !opts.ExistingTable {
+		dynamicSets := []struct {
+			name    string
+			entries []DynamicEntry
+		}{
+			{name: "dynamic_v4", entries: in.DynamicV4},
+			{name: "dynamic_v6", entries: in.DynamicV6},
+			{name: "nginx_ban_v4", entries: in.NginxBanV4},
+			{name: "nginx_ban_v6", entries: in.NginxBanV6},
+		}
+		for _, ds := range dynamicSets {
+			if len(ds.entries) > 0 {
+				writeAddDynamicElements(&b, tableName, ds.name, banTimeout, ds.entries)
+			}
+		}
+	}
+
+	b.WriteString("\n")
+	writeAtomicChainUpdates(&b, tableName, in)
+	if opts.ExistingTable && len(opts.PreviousSetHashes) > 0 {
+		writeRetiredGeoSets(&b, tableName, sets, opts.PreviousSetHashes)
+	}
 	return b.String(), nil
 }
 
-func RenderPlan(in RenderInput, chunkSize int) (ApplyPlan, error) {
+// All old chain references have been released. Only retire known per-port
+// sets, using destroy so a set already absent from the kernel is harmless.
+func writeRetiredGeoSets(b *strings.Builder, tableName string, sets []staticSetSpec, previous map[string]string) {
+	current := make(map[string]bool, len(sets))
+	for _, spec := range sets {
+		current[spec.name] = true
+	}
+	var retired []string
+	for name := range previous {
+		if !current[name] && geoRuleSetNameRe.MatchString(name) {
+			retired = append(retired, name)
+		}
+	}
+	sort.Strings(retired)
+	for _, name := range retired {
+		fmt.Fprintf(b, "destroy set inet %s %s\n", tableName, name)
+	}
+}
+
+// ApplyAtomic checks memory budget, renders the atomic replacement script, validates
+// it with `nft -c -f -`, and applies it with `nft -f -` in a single transaction.
+func ApplyAtomic(in RenderInput, opts UpdateOptions, execNFT func(check bool, script string) error, readMemAvailableKB func() (uint64, error)) error {
+	if execNFT == nil {
+		return errors.New("execNFT callback is required")
+	}
+	if _, err := resolveTableName(opts.TableName); err != nil {
+		return err
+	}
 	if err := validateRenderInput(in); err != nil {
-		return ApplyPlan{}, err
-	}
-	if chunkSize <= 0 {
-		chunkSize = DefaultSetChunkSize
+		return err
 	}
 
-	var checkBuf strings.Builder
-	writeTableResetHeader(&checkBuf, "# Generated by guardlab-ctl — skeleton ruleset (set elements loaded in batches)")
-	writeCountersAndSets(&checkBuf, in, false, false)
-	writeChains(&checkBuf, in)
-	checkBuf.WriteString("}\n")
-
-	var setupBuf strings.Builder
-	writeTableResetHeader(&setupBuf, "# Generated by guardlab-ctl — stage 1: table, counters and empty sets")
-	writeCountersAndSets(&setupBuf, in, false, false)
-	setupBuf.WriteString("}\n")
-
-	chunks := make([]string, 0)
-	chunks = appendIntervalChunks(chunks, "allow_v4", in.AllowV4, chunkSize)
-	chunks = appendIntervalChunks(chunks, "allow_v6", in.AllowV6, chunkSize)
-	chunks = appendIntervalChunks(chunks, "block_v4", in.BlockV4, chunkSize)
-	chunks = appendIntervalChunks(chunks, "block_v6", in.BlockV6, chunkSize)
-	chunks = appendIntervalChunks(chunks, "feed_v4", in.FeedV4, chunkSize)
-	chunks = appendIntervalChunks(chunks, "feed_v6", in.FeedV6, chunkSize)
-	if in.Config.GeoIPMode == "allow" || in.Config.GeoIPMode == "block" {
-		chunks = appendIntervalChunks(chunks, "geo_v4", in.GeoV4, chunkSize)
-		chunks = appendIntervalChunks(chunks, "geo_v6", in.GeoV6, chunkSize)
+	prefixCount := 0
+	for _, spec := range staticSetsForInput(in) {
+		if !spec.needsRefresh(opts) {
+			continue
+		}
+		prefixCount += len(spec.PREFIX)
 	}
-	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
-	chunks = appendDynamicChunks(chunks, "dynamic_v4", banTimeout, in.DynamicV4, chunkSize)
-	chunks = appendDynamicChunks(chunks, "dynamic_v6", banTimeout, in.DynamicV6, chunkSize)
+	if err := CheckMemoryBudget(prefixCount, readMemAvailableKB); err != nil {
+		return err
+	}
 
-	var chainsBuf strings.Builder
-	chainsBuf.WriteString("table inet guardlab {\n")
-	writeChains(&chainsBuf, in)
-	chainsBuf.WriteString("}\n")
+	script, err := RenderAtomicUpdate(in, opts)
+	if err != nil {
+		return err
+	}
+	if err := execNFT(true, script); err != nil {
+		return fmt.Errorf("nft check failed: %w", err)
+	}
+	if err := execNFT(false, script); err != nil {
+		return fmt.Errorf("nft apply failed: %w", err)
+	}
+	return nil
+}
 
-	return ApplyPlan{
-		CheckScript:   checkBuf.String(),
-		SetupScript:   setupBuf.String(),
-		ElementChunks: chunks,
-		ChainsScript:  chainsBuf.String(),
-	}, nil
+func resolveTableName(name string) (string, error) {
+	if name == "" {
+		return defaultTableName, nil
+	}
+	if !safeTableNameRe.MatchString(name) {
+		return "", fmt.Errorf("invalid nft table name: %q", name)
+	}
+	return name, nil
 }
 
 func validateRenderInput(in RenderInput) error {
@@ -111,6 +339,21 @@ func validateRenderInput(in RenderInput) error {
 	for _, ifc := range in.WanIfaces {
 		if !isSafeIfaceName(ifc) {
 			return fmt.Errorf("invalid WAN interface name: %q", ifc)
+		}
+	}
+	seen := make(map[string]bool, len(in.GeoRules))
+	for _, rule := range in.GeoRules {
+		name, _ := GeoRuleSetNames(rule.ID)
+		if !geoRuleSetNameRe.MatchString(name) || seen[rule.ID] {
+			return fmt.Errorf("invalid or duplicate GeoIP rule ID: %q", rule.ID)
+		}
+		seen[rule.ID] = true
+	}
+	for _, list := range [][]DynamicEntry{in.DynamicV4, in.DynamicV6, in.NginxBanV4, in.NginxBanV6} {
+		for _, e := range list {
+			if _, err := netip.ParseAddr(e.IP); err != nil {
+				return fmt.Errorf("invalid dynamic entry IP %q: %w", e.IP, err)
+			}
 		}
 	}
 	return nil
@@ -123,19 +366,19 @@ func effectiveBanTimeout(sec int) int {
 	return sec
 }
 
-func writeTableResetHeader(b *strings.Builder, comment string) {
-	b.WriteString(comment + "\n")
-	b.WriteString("table inet guardlab\n")
-	b.WriteString("delete table inet guardlab\n\n")
-	b.WriteString("table inet guardlab {\n")
+func effectiveLogRate(rate string) string {
+	if strings.TrimSpace(rate) == "" {
+		return "5/minute"
+	}
+	return rate
 }
 
-func writeCountersAndSets(b *strings.Builder, in RenderInput, includeIntervalElems, includeDynamicElems bool) {
-	// Named counters for fast O(1) status queries via `nft -j list counters table inet guardlab`
+func writeAtomicDeclarations(b *strings.Builder, in RenderInput, hookless bool) {
 	counters := []string{
 		"cnt_allow_v4", "cnt_allow_v6",
 		"cnt_block_v4", "cnt_block_v6",
 		"cnt_dynamic_v4", "cnt_dynamic_v6",
+		"cnt_nginx_v4", "cnt_nginx_v6",
 		"cnt_feed_v4", "cnt_feed_v6",
 		"cnt_geo_v4", "cnt_geo_v6",
 		"cnt_scan_v4", "cnt_scan_v6",
@@ -145,191 +388,291 @@ func writeCountersAndSets(b *strings.Builder, in RenderInput, includeIntervalEle
 	}
 	b.WriteString("\n")
 
-	intervalElems := func(s []netip.Prefix) []netip.Prefix {
-		if includeIntervalElems {
-			return s
-		}
-		return nil
-	}
-	writeIntervalSet(b, "allow_v4", "ipv4_addr", intervalElems(in.AllowV4))
-	writeIntervalSet(b, "allow_v6", "ipv6_addr", intervalElems(in.AllowV6))
-	writeIntervalSet(b, "block_v4", "ipv4_addr", intervalElems(in.BlockV4))
-	writeIntervalSet(b, "block_v6", "ipv6_addr", intervalElems(in.BlockV6))
-	writeIntervalSet(b, "feed_v4", "ipv4_addr", intervalElems(in.FeedV4))
-	writeIntervalSet(b, "feed_v6", "ipv6_addr", intervalElems(in.FeedV6))
-	if in.Config.GeoIPMode == "allow" || in.Config.GeoIPMode == "block" {
-		writeIntervalSet(b, "geo_v4", "ipv4_addr", intervalElems(in.GeoV4))
-		writeIntervalSet(b, "geo_v6", "ipv6_addr", intervalElems(in.GeoV6))
+	for _, spec := range staticSetsForInput(in) {
+		fmt.Fprintf(b, "\tset %s {\n\t\ttype %s\n\t\tflags interval\n\t}\n\n", spec.name, spec.typ)
 	}
 
-	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
-	var d4, d6 []DynamicEntry
-	if includeDynamicElems {
-		d4, d6 = in.DynamicV4, in.DynamicV6
+	dynamicSetDecls := []struct {
+		name string
+		typ  string
+	}{
+		{name: "dynamic_v4", typ: "ipv4_addr"},
+		{name: "dynamic_v6", typ: "ipv6_addr"},
+		{name: "nginx_ban_v4", typ: "ipv4_addr"},
+		{name: "nginx_ban_v6", typ: "ipv6_addr"},
+		{name: "scan_meter_v4", typ: "ipv4_addr"},
+		{name: "scan_meter_v6", typ: "ipv6_addr"},
 	}
-	writeDynamicSet(b, "dynamic_v4", "ipv4_addr", banTimeout, d4)
-	writeDynamicSet(b, "dynamic_v6", "ipv6_addr", banTimeout, d6)
+	for _, ds := range dynamicSetDecls {
+		// Omit set-level timeout because every element specifies explicit per-element
+		// timeout, avoiding set-redefinition mismatches on in-place table updates.
+		fmt.Fprintf(b, "\tset %s {\n\t\ttype %s\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}\n\n", ds.name, ds.typ)
+	}
 
-	if in.Config.AntiScanEnabled {
-		fmt.Fprintf(b, "\tset scan_meter_v4 {\n\t\ttype ipv4_addr\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}\n\n")
-		fmt.Fprintf(b, "\tset scan_meter_v6 {\n\t\ttype ipv6_addr\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}\n\n")
-	}
+	writeChainDecl(b, "raw_prerouting", hookless, "type filter hook prerouting priority raw - 5; policy accept;")
+	writeChainDecl(b, "wan_raw", hookless, "")
+	writeChainDecl(b, "input", hookless, "type filter hook input priority filter - 5; policy accept;")
+	writeChainDecl(b, "forward", hookless, "type filter hook forward priority filter - 5; policy accept;")
+	writeChainDecl(b, "wan_inbound", hookless, "")
+	writeChainDecl(b, "geo_policy", hookless, "")
+	writeChainDecl(b, "drop_scan_v4", hookless, "")
+	writeChainDecl(b, "drop_scan_v6", hookless, "")
 }
 
-func writeChains(b *strings.Builder, in RenderInput) {
+func writeChainDecl(b *strings.Builder, name string, hookless bool, hookSpec string) {
+	if hookless || hookSpec == "" {
+		fmt.Fprintf(b, "\tchain %s {\n\t}\n\n", name)
+		return
+	}
+	fmt.Fprintf(b, "\tchain %s {\n\t\t%s\n\t}\n\n", name, hookSpec)
+}
+
+func writeAtomicChainUpdates(b *strings.Builder, tableName string, in RenderInput) {
+	allChains := []string{
+		"raw_prerouting",
+		"wan_raw",
+		"input",
+		"forward",
+		"wan_inbound",
+		"geo_policy",
+		"drop_scan_v4",
+		"drop_scan_v6",
+	}
+	for _, ch := range allChains {
+		fmt.Fprintf(b, "flush chain inet %s %s\n", tableName, ch)
+	}
+	b.WriteString("\n")
+
 	banTimeout := effectiveBanTimeout(in.Config.AntiScanBanSec)
-	// WAN interface match expression & exempt ports
 	ifaceExpr := formatIfaceMatch(in.WanIfaces)
 	tcpExempt, udpExempt := config.ParseExemptPorts(in.Config.ExemptPorts)
+	tcpExempt = mergeTCPExemptPorts(tcpExempt, in.AutoExemptTCPPorts)
 
-	// Pre-conntrack raw hook (priority raw - 5): drops malformed TCP scans & blacklisted pure SYN floods before conntrack
-	b.WriteString("\tchain raw_prerouting {\n")
-	b.WriteString("\t\ttype filter hook prerouting priority raw - 5; policy accept;\n")
-	fmt.Fprintf(b, "\t\tiifname %s meta l4proto tcp jump wan_raw\n", ifaceExpr)
-	b.WriteString("\t}\n\n")
+	// 1. raw_prerouting
+	writeAddRule(b, tableName, "raw_prerouting", fmt.Sprintf("iifname %s meta l4proto tcp jump wan_raw", ifaceExpr))
 
-	b.WriteString("\tchain wan_raw {\n")
-	b.WriteString("\t\tip saddr { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return\n")
-	b.WriteString("\t\tip6 saddr { ::1, fe80::/10, fc00::/7 } return\n")
+	// 2. wan_raw (pre-conntrack TCP SYN & bogus scan flag filtering; TCP exempts only)
+	writeAddRule(b, tableName, "wan_raw", "ip saddr { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return")
+	writeAddRule(b, tableName, "wan_raw", "ip6 saddr { ::1, fe80::/10, fc00::/7 } return")
 	if len(in.AllowV4) > 0 {
-		b.WriteString("\t\tip saddr @allow_v4 return\n")
+		writeAddRule(b, tableName, "wan_raw", "ip saddr @allow_v4 return")
 	}
 	if len(in.AllowV6) > 0 {
-		b.WriteString("\t\tip6 saddr @allow_v6 return\n")
+		writeAddRule(b, tableName, "wan_raw", "ip6 saddr @allow_v6 return")
 	}
-	// Drop invalid/bogus TCP scan flag combinations before conntrack
-	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v4 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v6 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v4 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v6 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v4 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v6 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv4 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v4 drop\n")
-	b.WriteString("\t\tmeta nfproto ipv6 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v6 drop\n")
-	// Only inspect pure inbound SYN packets here; SYN+ACK / ACK return traffic passes untouched to conntrack
-	b.WriteString("\t\ttcp flags & (fin|syn|rst|ack) != syn return\n")
-	if len(in.BlockV4) > 0 {
-		writeDropRule(b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
-	}
-	if len(in.BlockV6) > 0 {
-		writeDropRule(b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
-	}
-	if len(in.FeedV4) > 0 {
-		writeDropRule(b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
-	}
-	if len(in.FeedV6) > 0 {
-		writeDropRule(b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
-	}
-	if len(tcpExempt) > 0 {
-		fmt.Fprintf(b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
-	}
-	writeDropRule(b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
-	b.WriteString("\t}\n\n")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv4 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v4 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv6 tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter name cnt_scan_v6 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv4 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v4 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv6 tcp flags & (syn|fin) == syn|fin counter name cnt_scan_v6 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv4 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v4 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv6 tcp flags & (syn|rst) == syn|rst counter name cnt_scan_v6 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv4 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v4 drop")
+	writeAddRule(b, tableName, "wan_raw", "meta nfproto ipv6 tcp flags & (fin|psh|urg) == fin|psh|urg counter name cnt_scan_v6 drop")
+	writeAddRule(b, tableName, "wan_raw", "tcp flags & (fin|syn|rst|ack) != syn return")
+	writeCommonPolicyRules(b, tableName, "wan_raw", in, tcpExempt, nil)
 
-	// input & forward hooks (priority filter - 5: runs before fw4 filter)
-	b.WriteString("\tchain input {\n")
-	b.WriteString("\t\ttype filter hook input priority filter - 5; policy accept;\n")
-	fmt.Fprintf(b, "\t\tiifname %s ct state new jump wan_inbound\n", ifaceExpr)
-	b.WriteString("\t}\n\n")
+	// 3. input & forward
+	writeAddRule(b, tableName, "input", fmt.Sprintf("iifname %s ct state new jump wan_inbound", ifaceExpr))
+	writeAddRule(b, tableName, "forward", fmt.Sprintf("iifname %s ct state new jump wan_inbound", ifaceExpr))
 
-	b.WriteString("\tchain forward {\n")
-	b.WriteString("\t\ttype filter hook forward priority filter - 5; policy accept;\n")
-	fmt.Fprintf(b, "\t\tiifname %s ct state new jump wan_inbound\n", ifaceExpr)
-	b.WriteString("\t}\n\n")
+	// 4. wan_inbound
+	writeAddRule(b, tableName, "wan_inbound", "meta nfproto ipv6 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, destination-unreachable, packet-too-big, time-exceeded, parameter-problem } return")
+	writeAddRule(b, tableName, "wan_inbound", "meta nfproto ipv6 udp sport 547 udp dport 546 return")
+	writeAddRule(b, tableName, "wan_inbound", "ip saddr { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return")
+	writeAddRule(b, tableName, "wan_inbound", "ip6 saddr { ::1, fe80::/10, fc00::/7 } return")
 
-	// Shared WAN inbound policy chain
-	b.WriteString("\tchain wan_inbound {\n")
-	b.WriteString("\t\t# Safety rails: never break IPv6 NDP/PMTU, DHCPv6, loopback, or private/link-local\n")
-	b.WriteString("\t\tmeta nfproto ipv6 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, destination-unreachable, packet-too-big, time-exceeded, parameter-problem } return\n")
-	b.WriteString("\t\tmeta nfproto ipv6 udp sport 547 udp dport 546 return\n")
-	b.WriteString("\t\tip saddr { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return\n")
-	b.WriteString("\t\tip6 saddr { ::1, fe80::/10, fc00::/7 } return\n")
-
-	// 1. Permanent allowlist (highest priority)
 	if len(in.AllowV4) > 0 {
-		b.WriteString("\t\tip saddr @allow_v4 counter name cnt_allow_v4 return\n")
+		writeAddRule(b, tableName, "wan_inbound", "ip saddr @allow_v4 counter name cnt_allow_v4 return")
 	}
 	if len(in.AllowV6) > 0 {
-		b.WriteString("\t\tip6 saddr @allow_v6 counter name cnt_allow_v6 return\n")
+		writeAddRule(b, tableName, "wan_inbound", "ip6 saddr @allow_v6 counter name cnt_allow_v6 return")
 	}
+	writeCommonPolicyRules(b, tableName, "wan_inbound", in, tcpExempt, udpExempt)
 
-	// 2. Manual permanent blocklist
-	if len(in.BlockV4) > 0 {
-		writeDropRule(b, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
-	}
-	if len(in.BlockV6) > 0 {
-		writeDropRule(b, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
-	}
-
-	// 3. Threat intelligence feeds (always enforced, even on anti-scan exempt ports)
-	if len(in.FeedV4) > 0 {
-		writeDropRule(b, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
-	}
-	if len(in.FeedV6) > 0 {
-		writeDropRule(b, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
-	}
-
-	// 4. GeoIP inbound policy (only apply when non-empty to prevent lockouts if download failed)
-	switch in.Config.GeoIPMode {
-	case "allow":
-		if len(in.GeoV4) > 0 {
-			writeDropRule(b, "ip saddr != @geo_v4", "cnt_geo_v4", "geo", in.Config)
-		}
-		if len(in.GeoV6) > 0 {
-			writeDropRule(b, "ip6 saddr != @geo_v6", "cnt_geo_v6", "geo", in.Config)
-		}
-	case "block":
-		if len(in.GeoV4) > 0 {
-			writeDropRule(b, "ip saddr @geo_v4", "cnt_geo_v4", "geo", in.Config)
-		}
-		if len(in.GeoV6) > 0 {
-			writeDropRule(b, "ip6 saddr @geo_v6", "cnt_geo_v6", "geo", in.Config)
-		}
-	}
-
-	// 5. Anti-scan exempt ports (bypass dynamic ban & anti-scan only; threat feeds still apply)
-	if len(tcpExempt) > 0 {
-		fmt.Fprintf(b, "\t\ttcp dport { %s } return\n", strings.Join(tcpExempt, ", "))
-	}
-	if len(udpExempt) > 0 {
-		fmt.Fprintf(b, "\t\tudp dport { %s } return\n", strings.Join(udpExempt, ", "))
-	}
-
-	// 6. Active dynamic banlist
-	writeDropRule(b, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
-	writeDropRule(b, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
-
-	// 7. Kernel-level anti-scan (rate-limited dynamic timeout ban)
 	if in.Config.AntiScanEnabled {
 		ratePerMin, burst := computeScanRate(in.Config.AntiScanThreshold, in.Config.AntiScanWindow)
 		meterTimeout := in.Config.AntiScanWindow
 		if meterTimeout < 60 {
 			meterTimeout = 60
 		}
-		fmt.Fprintf(b, "\t\tmeta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v4 { ip saddr timeout %ds } jump drop_scan_v4\n",
-			meterTimeout, ratePerMin, burst, banTimeout)
-		fmt.Fprintf(b, "\t\tmeta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v6 { ip6 saddr timeout %ds } jump drop_scan_v6\n",
-			meterTimeout, ratePerMin, burst, banTimeout)
+		writeAddRule(b, tableName, "wan_inbound",
+			fmt.Sprintf("meta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v4 { ip saddr timeout %ds } jump drop_scan_v4",
+				meterTimeout, ratePerMin, burst, banTimeout))
+		writeAddRule(b, tableName, "wan_inbound",
+			fmt.Sprintf("meta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v6 { ip6 saddr timeout %ds } jump drop_scan_v6",
+				meterTimeout, ratePerMin, burst, banTimeout))
+
+		// 5. drop_scan_v4 & drop_scan_v6
+		logRate := effectiveLogRate(in.Config.LogRate)
+		if in.Config.LogEnabled {
+			writeAddRule(b, tableName, "drop_scan_v4", fmt.Sprintf("limit rate %s log prefix \"guardlab:scan \"", logRate))
+		}
+		writeAddRule(b, tableName, "drop_scan_v4", "counter name cnt_scan_v4 drop")
+
+		if in.Config.LogEnabled {
+			writeAddRule(b, tableName, "drop_scan_v6", fmt.Sprintf("limit rate %s log prefix \"guardlab:scan \"", logRate))
+		}
+		writeAddRule(b, tableName, "drop_scan_v6", "counter name cnt_scan_v6 drop")
 	}
 
-	b.WriteString("\t}\n")
-
-	if in.Config.AntiScanEnabled {
-		b.WriteString("\n\tchain drop_scan_v4 {\n")
-		if in.Config.LogEnabled {
-			fmt.Fprintf(b, "\t\tlimit rate %s log prefix \"guardlab:scan \"\n", in.Config.LogRate)
-		}
-		b.WriteString("\t\tcounter name cnt_scan_v4 drop\n")
-		b.WriteString("\t}\n")
-
-		b.WriteString("\n\tchain drop_scan_v6 {\n")
-		if in.Config.LogEnabled {
-			fmt.Fprintf(b, "\t\tlimit rate %s log prefix \"guardlab:scan \"\n", in.Config.LogRate)
-		}
-		b.WriteString("\t\tcounter name cnt_scan_v6 drop\n")
-		b.WriteString("\t}\n")
+	if len(in.GeoRules) > 0 {
+		writeGeoPolicyChain(b, tableName, in)
 	}
+}
+
+func writeGeoPolicyChain(b *strings.Builder, tableName string, in RenderInput) {
+	emitProtoRule := func(proto string, ports []string, r GeoRuleRender, v4Set, v6Set string) {
+		if len(ports) == 0 {
+			return
+		}
+		portExpr := fmt.Sprintf("%s dport { %s }", proto, strings.Join(ports, ", "))
+		switch r.Mode {
+		case "allow":
+			if r.V4Active && len(r.V4) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip saddr != @"+v4Set, "cnt_geo_v4", "geo", in.Config)
+			}
+			if r.V6Active && len(r.V6) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip6 saddr != @"+v6Set, "cnt_geo_v6", "geo", in.Config)
+			}
+		case "block":
+			if r.V4Active && len(r.V4) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip saddr @"+v4Set, "cnt_geo_v4", "geo", in.Config)
+			}
+			if r.V6Active && len(r.V6) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip6 saddr @"+v6Set, "cnt_geo_v6", "geo", in.Config)
+			}
+		}
+		writeAddRule(b, tableName, "geo_policy", portExpr+" return")
+	}
+
+	for _, r := range in.GeoRules {
+		v4Set, v6Set := GeoRuleSetNames(r.ID)
+		emitProtoRule("tcp", r.TCPPorts, r, v4Set, v6Set)
+		emitProtoRule("udp", r.UDPPorts, r, v4Set, v6Set)
+	}
+	writeGlobalGeoRules(b, tableName, "geo_policy", in)
+}
+
+func writeGlobalGeoRules(b *strings.Builder, tableName, chainName string, in RenderInput) {
+	switch in.Config.GeoIPMode {
+	case "allow":
+		if in.GeoV4Active && len(in.GeoV4) > 0 {
+			writeDropRule(b, tableName, chainName, "ip saddr != @geo_v4", "cnt_geo_v4", "geo", in.Config)
+		}
+		if in.GeoV6Active && len(in.GeoV6) > 0 {
+			writeDropRule(b, tableName, chainName, "ip6 saddr != @geo_v6", "cnt_geo_v6", "geo", in.Config)
+		}
+	case "block":
+		if in.GeoV4Active && len(in.GeoV4) > 0 {
+			writeDropRule(b, tableName, chainName, "ip saddr @geo_v4", "cnt_geo_v4", "geo", in.Config)
+		}
+		if in.GeoV6Active && len(in.GeoV6) > 0 {
+			writeDropRule(b, tableName, chainName, "ip6 saddr @geo_v6", "cnt_geo_v6", "geo", in.Config)
+		}
+	}
+}
+
+func writeCommonPolicyRules(b *strings.Builder, tableName, chainName string, in RenderInput, tcpExempt, udpExempt []string) {
+	if len(in.BlockV4) > 0 {
+		writeDropRule(b, tableName, chainName, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
+	}
+	if len(in.BlockV6) > 0 {
+		writeDropRule(b, tableName, chainName, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
+	}
+	if len(in.FeedV4) > 0 {
+		writeDropRule(b, tableName, chainName, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
+	}
+	if len(in.FeedV6) > 0 {
+		writeDropRule(b, tableName, chainName, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
+	}
+	if len(in.GeoRules) > 0 {
+		writeAddRule(b, tableName, chainName, "jump geo_policy")
+	} else {
+		writeGlobalGeoRules(b, tableName, chainName, in)
+	}
+	writeDropRule(b, tableName, chainName, "ip saddr @nginx_ban_v4", "cnt_nginx_v4", "nginx", in.Config)
+	writeDropRule(b, tableName, chainName, "ip6 saddr @nginx_ban_v6", "cnt_nginx_v6", "nginx", in.Config)
+	if len(tcpExempt) > 0 {
+		writeAddRule(b, tableName, chainName, fmt.Sprintf("tcp dport { %s } return", strings.Join(tcpExempt, ", ")))
+	}
+	if len(udpExempt) > 0 {
+		writeAddRule(b, tableName, chainName, fmt.Sprintf("udp dport { %s } return", strings.Join(udpExempt, ", ")))
+	}
+	writeDropRule(b, tableName, chainName, "ip saddr @dynamic_v4", "cnt_dynamic_v4", "dynamic", in.Config)
+	writeDropRule(b, tableName, chainName, "ip6 saddr @dynamic_v6", "cnt_dynamic_v6", "dynamic", in.Config)
+}
+
+func writeAddRule(b *strings.Builder, tableName, chainName, rule string) {
+	fmt.Fprintf(b, "add rule inet %s %s %s\n", tableName, chainName, rule)
+}
+
+func writeDropRule(b *strings.Builder, tableName, chainName, match, counterName, tag string, cfg config.Config) {
+	if cfg.LogEnabled {
+		writeAddRule(b, tableName, chainName, fmt.Sprintf("%s limit rate %s log prefix \"guardlab:%s \"", match, effectiveLogRate(cfg.LogRate), tag))
+	}
+	writeAddRule(b, tableName, chainName, fmt.Sprintf("%s counter name %s drop", match, counterName))
+}
+
+func writeAddIntervalElements(b *strings.Builder, tableName, setName string, elems []netip.Prefix) {
+	fmt.Fprintf(b, "add element inet %s %s {\n", tableName, setName)
+	for i := 0; i < len(elems); i += 8 {
+		end := i + 8
+		if end > len(elems) {
+			end = len(elems)
+		}
+		b.WriteString("\t")
+		for j := i; j < end; j++ {
+			if j > i {
+				b.WriteString(", ")
+			}
+			b.WriteString(elems[j].String())
+		}
+		if end < len(elems) {
+			b.WriteString(",")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("}\n")
+}
+
+func writeAddDynamicElements(b *strings.Builder, tableName, setName string, timeoutSec int, entries []DynamicEntry) {
+	fmt.Fprintf(b, "add element inet %s %s {\n", tableName, setName)
+	for i, e := range entries {
+		exp := e.ExpiresSec
+		if exp < 1 {
+			exp = int64(timeoutSec)
+		}
+		comma := ","
+		if i == len(entries)-1 {
+			comma = ""
+		}
+		fmt.Fprintf(b, "\t%s timeout %ds%s\n", e.IP, exp, comma)
+	}
+	b.WriteString("}\n")
+}
+
+func mergeTCPExemptPorts(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, p := range base {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, raw := range extra {
+		s := strings.TrimSpace(raw)
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > 65535 {
+			continue
+		}
+		norm := strconv.Itoa(n)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out
 }
 
 func computeScanRate(threshold, windowSec int) (ratePerMin int, burst int) {
@@ -344,117 +687,6 @@ func computeScanRate(threshold, windowSec int) (ratePerMin int, burst int) {
 		ratePerMin = 1
 	}
 	return ratePerMin, threshold
-}
-
-func writeDropRule(b *strings.Builder, match, counterName, tag string, cfg config.Config) {
-	if cfg.LogEnabled {
-		fmt.Fprintf(b, "\t\t%s limit rate %s log prefix \"guardlab:%s \"\n", match, cfg.LogRate, tag)
-	}
-	fmt.Fprintf(b, "\t\t%s counter name %s drop\n", match, counterName)
-}
-
-func writeIntervalSet(b *strings.Builder, name, typ string, elems []netip.Prefix) {
-	fmt.Fprintf(b, "\tset %s {\n\t\ttype %s\n\t\tflags interval\n", name, typ)
-	if len(elems) > 0 {
-		b.WriteString("\t\telements = {\n")
-		for i := 0; i < len(elems); i += 8 {
-			end := i + 8
-			if end > len(elems) {
-				end = len(elems)
-			}
-			b.WriteString("\t\t\t")
-			for j := i; j < end; j++ {
-				if j > i {
-					b.WriteString(", ")
-				}
-				b.WriteString(elems[j].String())
-			}
-			if end < len(elems) {
-				b.WriteString(",")
-			}
-			b.WriteString("\n")
-		}
-		b.WriteString("\t\t}\n")
-	}
-	b.WriteString("\t}\n\n")
-}
-
-func writeDynamicSet(b *strings.Builder, name, typ string, timeoutSec int, entries []DynamicEntry) {
-	fmt.Fprintf(b, "\tset %s {\n\t\ttype %s\n\t\tflags dynamic,timeout\n\t\ttimeout %ds\n\t\tsize 65536\n", name, typ, timeoutSec)
-	if len(entries) > 0 {
-		b.WriteString("\t\telements = {\n")
-		for i, e := range entries {
-			exp := e.ExpiresSec
-			if exp < 1 {
-				exp = int64(timeoutSec)
-			}
-			comma := ","
-			if i == len(entries)-1 {
-				comma = ""
-			}
-			fmt.Fprintf(b, "\t\t\t%s timeout %ds%s\n", e.IP, exp, comma)
-		}
-		b.WriteString("\t\t}\n")
-	}
-	b.WriteString("\t}\n\n")
-}
-
-func appendIntervalChunks(dst []string, setName string, elems []netip.Prefix, chunkSize int) []string {
-	for start := 0; start < len(elems); start += chunkSize {
-		end := start + chunkSize
-		if end > len(elems) {
-			end = len(elems)
-		}
-		part := elems[start:end]
-		var b strings.Builder
-		fmt.Fprintf(&b, "add element inet guardlab %s {\n", setName)
-		for i := 0; i < len(part); i += 8 {
-			rowEnd := i + 8
-			if rowEnd > len(part) {
-				rowEnd = len(part)
-			}
-			b.WriteString("\t")
-			for j := i; j < rowEnd; j++ {
-				if j > i {
-					b.WriteString(", ")
-				}
-				b.WriteString(part[j].String())
-			}
-			if rowEnd < len(part) {
-				b.WriteString(",")
-			}
-			b.WriteString("\n")
-		}
-		b.WriteString("}\n")
-		dst = append(dst, b.String())
-	}
-	return dst
-}
-
-func appendDynamicChunks(dst []string, setName string, timeoutSec int, entries []DynamicEntry, chunkSize int) []string {
-	for start := 0; start < len(entries); start += chunkSize {
-		end := start + chunkSize
-		if end > len(entries) {
-			end = len(entries)
-		}
-		part := entries[start:end]
-		var b strings.Builder
-		fmt.Fprintf(&b, "add element inet guardlab %s {\n", setName)
-		for i, e := range part {
-			exp := e.ExpiresSec
-			if exp < 1 {
-				exp = int64(timeoutSec)
-			}
-			comma := ","
-			if i == len(part)-1 {
-				comma = ""
-			}
-			fmt.Fprintf(&b, "\t%s timeout %ds%s\n", e.IP, exp, comma)
-		}
-		b.WriteString("}\n")
-		dst = append(dst, b.String())
-	}
-	return dst
 }
 
 func formatIfaceMatch(ifaces []string) string {

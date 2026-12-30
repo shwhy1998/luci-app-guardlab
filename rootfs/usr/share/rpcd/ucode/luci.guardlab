@@ -1,11 +1,24 @@
 #!/usr/bin/env ucode
 'use strict';
 
-import { popen } from 'fs';
-import { cursor } from 'uci';
+import { popen, open, unlink, chmod } from 'fs';
 
 const CTL = getenv('GUARDLAB_CTL_BIN') || '/usr/bin/guardlab-ctl';
-const INIT = getenv('GUARDLAB_INIT_SCRIPT') || '/etc/init.d/guardlab';
+
+const BAN_SOURCES = [ 'all', 'scan', 'nginx', 'manual', 'unknown' ];
+const BAN_SORTS = [ 'expires', 'ip', 'source' ];
+const ORDERS = [ 'asc', 'desc' ];
+const EVENT_KINDS = [ 'linkage', 'logs' ];
+const EVENT_SOURCES = [ 'all', 'nft', 'syslog', 'watch' ];
+const RELOAD_MODULES = [ 'all', 'firewall', 'nginx', 'watch' ];
+
+function inList(val, list) {
+	for (let item in list) {
+		if (val == item)
+			return true;
+	}
+	return false;
+}
 
 function isSafeIP(s) {
 	if (type(s) != 'string' || length(s) < 2 || length(s) > 64)
@@ -13,160 +26,370 @@ function isSafeIP(s) {
 	return match(s, /^[0-9a-fA-F:.\/]+$/) != null;
 }
 
+function isSafeListenIP(s) {
+	if (type(s) != 'string' || length(s) > 64)
+		return false;
+	return s == '' || match(s, /^[0-9a-fA-F:.]+$/) != null;
+}
+
+function isSafePath(s) {
+	if (type(s) != 'string' || length(s) > 512)
+		return false;
+	return s == '' || match(s, /^[A-Za-z0-9._\/@+-]+$/) != null;
+}
+
 function shellQuote(s) {
 	return "'" + replace(s, "'", "'\\''") + "'";
+}
+
+function toInt(v) {
+	if (type(v) == 'int')
+		return v;
+	if (type(v) == 'double')
+		return (v != v || v % 1 != 0) ? null : int(v);
+	if (type(v) == 'string') {
+		let s = trim(v);
+		if (match(s, /^-?[0-9]+$/) == null)
+			return null;
+		let n = int(s);
+		return (n == null || n != n) ? null : n;
+	}
+	return null;
+}
+
+function invalidArg(field, message) {
+	return { ok: false, error: 'INVALID_ARGUMENT', field: field, message: message };
+}
+
+function commandFailed() {
+	return { ok: false, error: 'COMMAND_FAILED', message: '操作执行失败' };
 }
 
 function runJSON(cmd) {
 	let p = popen(cmd + ' 2>/dev/null', 'r');
 	if (!p)
-		return { ok: false, error: 'popen failed' };
+		return commandFailed();
 	let out = p.read('all') || '';
 	p.close();
+	if (trim(out) == '')
+		return commandFailed();
 	try {
-		return json(out);
+		let parsed = json(out);
+		if (type(parsed) != 'object')
+			return commandFailed();
+		return parsed;
 	} catch (e) {
-		return { ok: false, error: trim(out) || 'invalid json output' };
+		return commandFailed();
 	}
+}
+
+function runJSONWithStdin(subcmd, obj) {
+	let mp = popen('mktemp /tmp/guardlab-rpc.XXXXXX 2>/dev/null', 'r');
+	if (!mp)
+		return commandFailed();
+	let tmpPath = trim(mp.read('all') || '');
+	mp.close();
+	if (!tmpPath)
+		return commandFailed();
+
+	chmod(tmpPath, 0o600);
+	let f = open(tmpPath, 'w');
+	if (!f) {
+		unlink(tmpPath);
+		return commandFailed();
+	}
+
+	let written = false;
+	try {
+		f.write(sprintf('%J', obj));
+		written = true;
+	} catch (e) {
+		written = false;
+	}
+	f.close();
+
+	if (!written) {
+		unlink(tmpPath);
+		return commandFailed();
+	}
+
+	let res = runJSON(`${shellQuote(CTL)} ${subcmd} < ${shellQuote(tmpPath)}`);
+	unlink(tmpPath);
+	return res;
 }
 
 const methods = {
 	status: {
 		call: function() {
-			return runJSON(`${CTL} status`);
+			return runJSON(`${shellQuote(CTL)} status`);
 		}
 	},
 
-	detect_wan: {
+	feeds: {
 		call: function() {
-			return runJSON(`${CTL} detect-wan`);
+			return runJSON(`${shellQuote(CTL)} feeds`);
 		}
 	},
 
-	dynamic_list: {
+	sites: {
 		call: function() {
-			return runJSON(`${CTL} dynamic-list`);
+			return runJSON(`${shellQuote(CTL)} sites`);
 		}
 	},
 
-	logs: {
-		args: { limit: 80 },
+	certs: {
+		call: function() {
+			return runJSON(`${shellQuote(CTL)} certs`);
+		}
+	},
+
+	entry_get: {
+		call: function() {
+			return runJSON(`${shellQuote(CTL)} entry-get`);
+		}
+	},
+
+	bans: {
+		args: {
+			search: '',
+			source: 'all',
+			site: '',
+			sort: 'expires',
+			order: 'desc',
+			page: 1,
+			page_size: 20
+		},
 		call: function(req) {
-			let lim = int(req.args?.limit || 80);
-			if (lim < 1) lim = 1;
-			if (lim > 500) lim = 500;
-			return runJSON(`${CTL} logs ${lim}`);
+			let args = req.args || {};
+			let search = trim('' + (args.search != null ? args.search : ''));
+			if (length(search) > 64 || match(search, /^[0-9a-fA-F:.\/-]*$/) == null)
+				return invalidArg('search', '无效的搜索关键词');
+
+			let source = (args.source != null && args.source != '') ? trim('' + args.source) : 'all';
+			if (!inList(source, BAN_SOURCES))
+				return invalidArg('source', '无效的来源过滤条件');
+
+			let site = trim('' + (args.site != null ? args.site : ''));
+			if (length(site) > 64 || match(site, /^[A-Za-z0-9_.-]*$/) == null)
+				return invalidArg('site', '无效的站点过滤条件');
+
+			let sort = (args.sort != null && args.sort != '') ? trim('' + args.sort) : 'expires';
+			if (!inList(sort, BAN_SORTS))
+				return invalidArg('sort', '无效的排序字段');
+
+			let order = (args.order != null && args.order != '') ? trim('' + args.order) : 'desc';
+			if (!inList(order, ORDERS))
+				return invalidArg('order', '无效的排序方向');
+
+			let page = args.page != null ? toInt(args.page) : 1;
+			if (page == null || page < 1)
+				return invalidArg('page', '无效的页码');
+
+			let pageSize = args.page_size != null ? toInt(args.page_size) : 20;
+			if (pageSize == null || pageSize < 1 || pageSize > 100)
+				return invalidArg('page_size', '无效的每页条数');
+
+			return runJSON(
+				`${shellQuote(CTL)} bans` +
+				` --search ${shellQuote(search)}` +
+				` --source ${shellQuote(source)}` +
+				` --site ${shellQuote(site)}` +
+				` --sort ${shellQuote(sort)}` +
+				` --order ${shellQuote(order)}` +
+				` --page ${page}` +
+				` --page-size ${pageSize}`
+			);
 		}
 	},
 
-	sync_and_apply: {
+	events: {
+		args: {
+			kind: 'logs',
+			source: 'all',
+			limit: 200
+		},
+		call: function(req) {
+			let args = req.args || {};
+			let kind = (args.kind != null && args.kind != '') ? trim('' + args.kind) : 'logs';
+			if (!inList(kind, EVENT_KINDS))
+				return invalidArg('kind', '无效的事件类型');
+
+			let source = (args.source != null && args.source != '') ? trim('' + args.source) : 'all';
+			if (!inList(source, EVENT_SOURCES))
+				return invalidArg('source', '无效的事件来源');
+
+			let limit = args.limit != null ? toInt(args.limit) : 200;
+			if (limit == null || limit < 1 || limit > 500)
+				return invalidArg('limit', '无效的查询条数');
+
+			return runJSON(
+				`${shellQuote(CTL)} events` +
+				` --kind ${shellQuote(kind)}` +
+				` --source ${shellQuote(source)}` +
+				` --limit ${limit}`
+			);
+		}
+	},
+
+	reload: {
+		args: { module: 'all' },
+		call: function(req) {
+			let mod = (req.args?.module != null && req.args.module != '') ? trim('' + req.args.module) : 'all';
+			if (!inList(mod, RELOAD_MODULES))
+				return invalidArg('module', '无效的重载模块');
+			return runJSON(`${shellQuote(CTL)} reconcile --module ${shellQuote(mod)} --force`);
+		}
+	},
+
+	sync: {
 		call: function() {
-			let syncRes = runJSON(`${CTL} sync`);
-			let c = cursor();
-			let enabled = c.get('guardlab', 'main', 'enabled');
-			let applyRes = null;
-			if (enabled == '1') {
-				applyRes = runJSON(`${CTL} apply`);
+			return runJSON(`${shellQuote(CTL)} sync`);
+		}
+	},
+
+	entry_apply: {
+		args: {
+			base_version: '',
+			listen_ip: '',
+			ipv6: false,
+			http_enabled: true,
+			http_port: 80,
+			https_enabled: false,
+			https_port: 443,
+			cert_path: '',
+			key_path: '',
+			redirect_https: false,
+			lan_only: true
+		},
+		call: function(req) {
+			let args = req.args || {};
+			let baseVersion = trim('' + (args.base_version != null ? args.base_version : ''));
+			if (match(baseVersion, /^[0-9a-fA-F]{16,128}$/) == null)
+				return invalidArg('base_version', '无效的配置版本标识');
+
+			let listenIP = trim('' + (args.listen_ip != null ? args.listen_ip : ''));
+			if (!isSafeListenIP(listenIP))
+				return invalidArg('listen_ip', '无效的监听地址');
+
+			let httpEnabled = args.http_enabled != null ? !!args.http_enabled : true;
+			let httpsEnabled = args.https_enabled != null ? !!args.https_enabled : false;
+			if (!httpEnabled && !httpsEnabled)
+				return invalidArg('http_enabled', 'HTTP 与 HTTPS 至少需开启一项');
+
+			let httpPort = args.http_port != null ? toInt(args.http_port) : 80;
+			if (httpEnabled) {
+				if (httpPort == null || httpPort < 1 || httpPort > 65535)
+					return invalidArg('http_port', 'HTTP 端口无效');
+			} else if (httpPort == null) {
+				httpPort = 80;
+			} else if (httpPort < 1 || httpPort > 65535) {
+				return invalidArg('http_port', 'HTTP 端口无效');
 			}
-			let ok = !!(syncRes && syncRes.ok) && (enabled != '1' || !!(applyRes && applyRes.ok));
-			let errMsg = '';
-			if (!ok) {
-				if (applyRes && !applyRes.ok && applyRes.error) {
-					errMsg = applyRes.error;
-				} else if (syncRes && syncRes.error) {
-					errMsg = syncRes.error;
-				} else if (syncRes && type(syncRes.sources) == 'array') {
-					let failed = [];
-					for (let s in syncRes.sources) {
-						if (!s.ok && !s.cached)
-							push(failed, `${s.id}: ${s.error || 'failed'}`);
-					}
-					if (length(failed) > 0)
-						errMsg = join('; ', failed);
-				}
+
+			let httpsPort = args.https_port != null ? toInt(args.https_port) : 443;
+			if (httpsEnabled) {
+				if (httpsPort == null || httpsPort < 1 || httpsPort > 65535)
+					return invalidArg('https_port', 'HTTPS 端口无效');
+			} else if (httpsPort == null) {
+				httpsPort = 443;
+			} else if (httpsPort < 1 || httpsPort > 65535) {
+				return invalidArg('https_port', 'HTTPS 端口无效');
 			}
-			let resp = {
-				ok: ok,
-				sync: syncRes,
-				apply: applyRes
+
+			let certPath = trim('' + (args.cert_path != null ? args.cert_path : ''));
+			if (!isSafePath(certPath))
+				return invalidArg('cert_path', '证书路径包含非法字符');
+
+			let keyPath = trim('' + (args.key_path != null ? args.key_path : ''));
+			if (!isSafePath(keyPath))
+				return invalidArg('key_path', '私钥路径包含非法字符');
+
+			let payload = {
+				base_version: baseVersion,
+				listen_ip: listenIP,
+				ipv6: !!args.ipv6,
+				http_enabled: httpEnabled,
+				http_port: httpPort,
+				https_enabled: httpsEnabled,
+				https_port: httpsPort,
+				cert_path: certPath,
+				key_path: keyPath,
+				redirect_https: !!args.redirect_https,
+				lan_only: args.lan_only != null ? !!args.lan_only : true
 			};
-			if (errMsg)
-				resp.error = errMsg;
-			return resp;
+
+			return runJSONWithStdin('entry-apply', payload);
 		}
 	},
 
-	service_action: {
-		args: { action: '' },
+	entry_confirm: {
+		args: { tx_id: '', proof: '' },
 		call: function(req) {
-			let act = req.args?.action || '';
-			if (act != 'start' && act != 'stop' && act != 'restart' && act != 'reload')
-				return { ok: false, error: 'invalid action' };
-			let p = popen(`${INIT} ${act} 2>&1`, 'r');
-			if (!p)
-				return { ok: false, error: 'failed to run init script' };
-			let out = p.read('all') || '';
-			let rc = p.close();
-			return { ok: rc == 0, output: trim(out) };
+			let args = req.args || {};
+			let txId = trim('' + (args.tx_id != null ? args.tx_id : ''));
+			if (match(txId, /^[0-9a-f]{32}$/) == null)
+				return invalidArg('tx_id', '无效的事务标识');
+
+			let proof = trim('' + (args.proof != null ? args.proof : ''));
+			if (match(proof, /^[0-9a-f]{64}$/) == null)
+				return invalidArg('proof', '无效的确认凭据');
+
+			return runJSONWithStdin('entry-confirm', {
+				tx_id: txId,
+				proof: proof
+			});
 		}
 	},
 
-	unban: {
-		args: { ip: '' },
+	entry_rollback: {
+		args: { tx_id: '' },
 		call: function(req) {
-			let ip = trim(req.args?.ip || '');
-			if (!isSafeIP(ip))
-				return { ok: false, error: 'invalid ip' };
-			return runJSON(`${CTL} unban ${shellQuote(ip)}`);
+			let txId = trim('' + (req.args?.tx_id != null ? req.args.tx_id : ''));
+			if (match(txId, /^[0-9a-f]{32}$/) == null)
+				return invalidArg('tx_id', '无效的事务标识');
+
+			return runJSONWithStdin('entry-rollback', {
+				tx_id: txId
+			});
 		}
 	},
 
 	ban: {
 		args: { ip: '', timeout: 3600 },
 		call: function(req) {
-			let ip = trim(req.args?.ip || '');
-			let t = int(req.args?.timeout || 3600);
+			let ip = trim('' + (req.args?.ip != null ? req.args.ip : ''));
 			if (!isSafeIP(ip))
-				return { ok: false, error: 'invalid ip' };
+				return invalidArg('ip', '无效的 IP 地址');
+
+			let t = req.args?.timeout != null ? toInt(req.args.timeout) : 3600;
+			if (t == null)
+				return invalidArg('timeout', '无效的封禁时长');
 			if (t < 60) t = 60;
 			if (t > 604800) t = 604800;
-			return runJSON(`${CTL} ban ${shellQuote(ip)} ${t}`);
+
+			return runJSON(`${shellQuote(CTL)} ban ${shellQuote(ip)} ${t}`);
+		}
+	},
+
+	unban: {
+		args: { ip: '' },
+		call: function(req) {
+			let ip = trim('' + (req.args?.ip != null ? req.args.ip : ''));
+			if (!isSafeIP(ip))
+				return invalidArg('ip', '无效的 IP 地址');
+
+			return runJSON(`${shellQuote(CTL)} unban ${shellQuote(ip)}`);
 		}
 	},
 
 	ban_permanent: {
 		args: { ip: '' },
 		call: function(req) {
-			let ip = trim(req.args?.ip || '');
+			let ip = trim('' + (req.args?.ip != null ? req.args.ip : ''));
 			if (!isSafeIP(ip))
-				return { ok: false, error: 'invalid ip' };
-			let c = cursor();
-			let list = c.get('guardlab', 'main', 'blocklist') || [];
-			if (type(list) != 'array')
-				list = [ list ];
-			let exists = false;
-			for (let item in list) {
-				if (item == ip) {
-					exists = true;
-					break;
-				}
-			}
-			if (!exists) {
-				push(list, ip);
-				if (!c.set('guardlab', 'main', 'blocklist', list))
-					return { ok: false, error: '无法写入永久黑名单配置' };
-				if (!c.commit('guardlab'))
-					return { ok: false, error: '永久黑名单配置提交失败' };
-			}
-			if (c.get('guardlab', 'main', 'enabled') != '1')
-				return { ok: true, ip: ip, warning: '永久黑名单已保存，GuardLab 未启用，未应用规则。' };
-			let applyRes = runJSON(`${CTL} apply`);
-			if (!applyRes || !applyRes.ok || !applyRes.applied)
-				return { ok: false, ip: ip, apply: applyRes, error: '永久黑名单已保存，但规则应用失败，未主动解除临时封禁' };
-			let unbanRes = runJSON(`${CTL} unban ${shellQuote(ip)}`);
-			if (!unbanRes || !unbanRes.ok)
-				return { ok: true, ip: ip, apply: applyRes, warning: '永久黑名单已应用，但未能确认临时封禁已清除。' };
-			return { ok: true, ip: ip, apply: applyRes };
+				return invalidArg('ip', '无效的 IP 地址');
+
+			return runJSON(`${shellQuote(CTL)} ban-permanent ${shellQuote(ip)}`);
 		}
 	}
 };

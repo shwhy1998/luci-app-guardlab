@@ -1,34 +1,52 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"guardlab/internal/apply"
+	"guardlab/internal/certs"
 	"guardlab/internal/cidr"
 	"guardlab/internal/config"
-	"guardlab/internal/feeds"
+	"guardlab/internal/entry"
 	"guardlab/internal/geoip"
 	"guardlab/internal/nft"
+	"guardlab/internal/watch"
 )
 
-const appVersion = "0.1.4"
+const (
+	appVersion          = "2.0.0"
+	firewallLockName    = "guardlab.lock"
+	nginxLockName       = "nginx.lock"
+	maxLuciPayloadBytes = 64 * 1024
+)
 
 var (
-	uciPath   = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")
-	dataDir   = envOr("GUARDLAB_DATA_DIR", "/etc/guardlab")
-	runDir    = envOr("GUARDLAB_RUN_DIR", "/var/run/guardlab")
-	proxyAddr = envOr("GUARDLAB_PROXY_ADDR", "127.0.0.1:7890")
+	uciPath      = envOr("GUARDLAB_UCI_PATH", "/etc/config/guardlab")
+	dataDir      = envOr("GUARDLAB_DATA_DIR", "/etc/guardlab")
+	runDir       = envOr("GUARDLAB_RUN_DIR", "/var/run/guardlab")
+	proxyAddr    = envOr("GUARDLAB_PROXY_ADDR", "127.0.0.1:7890")
+	nginxUCIPath = envOr("GUARDLAB_NGINX_UCI_PATH", "/etc/config/nginx")
+	nginxConfDir = envOr("GUARDLAB_NGINX_CONF_DIR", "/etc/nginx/conf.d")
+	certDir      = envOr("GUARDLAB_CERT_DIR", "/etc/ssl/acme")
+	cronPath     = envOr("GUARDLAB_CRON_PATH", "/etc/crontabs/root")
+
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	ulaPrefix   = netip.MustParsePrefix("fc00::/7")
 )
 
 func envOr(k, def string) string {
@@ -38,76 +56,145 @@ func envOr(k, def string) string {
 	return def
 }
 
+func nginxSockPath() string      { return filepath.Join(runDir, "nginx.sock") }
+func watchSockPath() string      { return filepath.Join(runDir, "watch.sock") }
+func nginxBakDir() string        { return filepath.Join(runDir, "nginx-bak") }
+func nginxErrorPath() string     { return filepath.Join(runDir, "nginx_last_error.json") }
+func manualBansPath() string     { return filepath.Join(runDir, "manual_bans.json") }
+func statePath() string          { return filepath.Join(runDir, "state.json") }
+func entryPendingPath() string   { return filepath.Join(dataDir, "entry_pending.json") }
+func entryResultPath() string    { return filepath.Join(runDir, "entry_tx_result.json") }
+func entryProofPath() string     { return filepath.Join(runDir, "entry_proof.json") }
+func entryLocationsPath() string { return filepath.Join(nginxConfDir, "guardlab-entry.locations") }
+func cronFilePath() string       { return cronPath }
+
+type counterStat struct {
+	Packets int64 `json:"packets"`
+	Bytes   int64 `json:"bytes"`
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		printErr("usage: guardlab-ctl <version|sync|render|apply|stop|status|dynamic-list|unban|ban|logs|detect-wan>")
+		printErrCode("INVALID_ARGS", "usage: guardlab-ctl <version|reconcile|sync|stop|status|feeds|sites|certs|bans|events|ban|unban|ban-permanent|entry-get|entry-apply|entry-proof|entry-confirm|entry-rollback|entry-watchdog|entry-recover|watch|watch-reload>")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
+	args := os.Args[2:]
 	switch cmd {
 	case "version":
 		writeJSON(map[string]any{"ok": true, "version": appVersion})
-	case "detect-wan":
-		ifaces := detectWanIfaces()
-		writeJSON(map[string]any{"ok": true, "wan_ifaces": ifaces})
+	case "reconcile":
+		cmdReconcile(args)
 	case "sync":
 		cmdSync()
-	case "render":
-		cmdRender(false)
-	case "apply":
-		cmdRender(true)
 	case "stop":
 		cmdStop()
 	case "status":
 		cmdStatus()
-	case "dynamic-list":
-		cmdDynamicList()
-	case "unban":
-		if len(os.Args) < 3 {
-			printErr("usage: guardlab-ctl unban <ip>")
-			os.Exit(2)
-		}
-		cmdUnban(os.Args[2])
+	case "feeds":
+		cmdFeeds()
+	case "sites":
+		cmdSites()
+	case "certs":
+		cmdCerts()
+	case "bans":
+		cmdBans(args)
+	case "events":
+		cmdEvents(args)
 	case "ban":
-		if len(os.Args) < 3 {
-			printErr("usage: guardlab-ctl ban <ip> [timeout_sec]")
-			os.Exit(2)
-		}
-		timeout := 3600
-		if len(os.Args) >= 4 {
-			if n, err := strconv.Atoi(os.Args[3]); err == nil && n >= 60 {
-				timeout = n
-			}
-		}
-		cmdBan(os.Args[2], timeout)
-	case "logs":
-		limit := 80
-		if len(os.Args) >= 3 {
-			if n, err := strconv.Atoi(os.Args[2]); err == nil && n > 0 && n <= 500 {
-				limit = n
-			}
-		}
-		cmdLogs(limit)
+		cmdBan(args)
+	case "unban":
+		cmdUnban(args)
+	case "ban-permanent":
+		cmdBanPermanent(args)
+	case "entry-get":
+		cmdEntryGet()
+	case "entry-apply":
+		cmdEntryApply()
+	case "entry-proof":
+		cmdEntryProof()
+	case "entry-confirm":
+		cmdEntryConfirm()
+	case "entry-rollback":
+		cmdEntryRollback()
+	case "entry-watchdog":
+		cmdEntryWatchdog(args)
+	case "entry-recover":
+		cmdEntryRecover()
+	case "watch":
+		cmdWatch()
+	case "watch-reload":
+		cmdWatchReload()
 	default:
-		printErr("unknown command: " + cmd)
+		printErrCode("UNKNOWN_COMMAND", "unknown command: "+cmd)
 		os.Exit(2)
 	}
 }
 
-func mustLoadConfig() config.Config {
-	cfg, err := config.LoadFile(uciPath)
-	if err != nil {
-		printErr("read GuardLab config failed")
-		os.Exit(1)
-	}
-	return cfg
+func writeJSON(v any) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	_, _ = os.Stdout.Write(buf.Bytes())
 }
 
-func resolveWanIfaces(cfg config.Config) []string {
-	if len(cfg.WanIfaces) > 0 {
-		return cfg.WanIfaces
+func printErr(msg string) {
+	writeJSON(map[string]any{"ok": false, "error": msg})
+}
+
+func printErrCode(code, msg string) {
+	writeJSON(map[string]any{
+		"ok":      false,
+		"error":   code,
+		"message": msg,
+	})
+}
+
+func printStructuredErr(code, field, msg string) {
+	out := map[string]any{
+		"ok":      false,
+		"error":   code,
+		"message": msg,
 	}
-	return detectWanIfaces()
+	if field != "" {
+		out["field"] = field
+	}
+	writeJSON(out)
+}
+
+func tryLockFunc(dir, name string) func() (func(), error) {
+	return func() (func(), error) {
+		return acquireNamedLock(dir, name), nil
+	}
+}
+
+func readConfigWithVersion(path string) (config.Config, string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return config.Default(), "", err
+	}
+	sum := sha256.Sum256(raw)
+	ver := hex.EncodeToString(sum[:])
+	cfg, err := config.ParseUCI(bytes.NewReader(raw))
+	if err != nil {
+		return config.Default(), "", err
+	}
+	return cfg, ver, nil
+}
+
+func parseCleanIP(rawIP string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid IP address: %s", rawIP)
+	}
+	return addr.Unmap(), nil
+}
+
+func parseUserList(items []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	joined := strings.Join(items, "\n")
+	raw4, raw6, _ := cidr.ParseLines(strings.NewReader(joined), false)
+	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
 }
 
 func detectWanIfaces() []string {
@@ -121,7 +208,7 @@ func detectWanIfaces() []string {
 		}
 	}
 
-	// Prefer OpenWrt's authoritative wan/wan6 l3_device via ubus (avoids grabbing IPTV VLANs)
+	// Prefer OpenWrt's authoritative wan/wan6 l3_device via ubus (avoids grabbing IPTV VLANs).
 	for _, netName := range []string{"wan", "wan6"} {
 		raw, err := exec.Command("ubus", "call", "network.interface."+netName, "status").Output()
 		if err != nil {
@@ -145,7 +232,7 @@ func detectWanIfaces() []string {
 		return out
 	}
 
-	// Fallback: primary (lowest-metric) default route device for IPv4 / IPv6
+	// Fallback: primary default route device for IPv4 / IPv6.
 	for _, args := range [][]string{{"-4", "route", "show", "default"}, {"-6", "route", "show", "default"}} {
 		raw, err := exec.Command("ip", args...).Output()
 		if err != nil {
@@ -168,225 +255,326 @@ func detectWanIfaces() []string {
 	return out
 }
 
-func parseUserList(items []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
-	joined := strings.Join(items, "\n")
-	raw4, raw6, _ := cidr.ParseLines(strings.NewReader(joined), false)
-	return cidr.MergeV4(raw4), cidr.MergeV6(raw6)
+func resolveWanIfaces(cfg config.Config) []string {
+	if len(cfg.WanIfaces) > 0 {
+		return cfg.WanIfaces
+	}
+	return detectWanIfaces()
 }
 
-func openGeoDB() *geoip.DB {
-	db, err := geoip.Open(filepath.Join(dataDir, "Country.mmdb"))
-	if err != nil {
-		return nil
-	}
-	return db
-}
-
-func cmdSync() {
-	unlock := acquireLock(runDir)
-	defer unlock()
-	cfg := mustLoadConfig()
-	cacheDir := filepath.Join(dataDir, "feeds")
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	rep := feeds.SyncAll(ctx, cacheDir, cfg.Feeds, cfg.CustomFeeds, cfg.GeoIPMode, cfg.GeoIPCountries, proxyAddr)
-	dbErr := feeds.SyncGeoIPDB(ctx, filepath.Join(dataDir, "Country.mmdb"), proxyAddr)
-	writeJSON(finishSync(dataDir, rep, dbErr))
-}
-
-func finishSync(dir string, rep feeds.SyncReport, dbErr error) feeds.SyncReport {
-	// A fresh file may have skipped download. Verify it before reporting success
-	// or offering it as a fallback. Never expose the underlying request URL.
-	_, openErr := geoip.Open(filepath.Join(dir, "Country.mmdb"))
-	db := feeds.SourceResult{ID: "mmdb", OK: dbErr == nil && openErr == nil}
-	if !db.OK {
-		db.Cached = openErr == nil
-		db.Error = "MMDB update or validation failed"
-		rep.OK = rep.OK && db.Cached
-	}
-	rep.Sources = append(rep.Sources, db)
-	if err := feeds.SaveSyncReport(filepath.Join(dir, "feeds"), rep); err != nil {
-		rep.OK = false
-		rep.Sources = append(rep.Sources, feeds.SourceResult{ID: "sync_report", Error: "cannot save sync report"})
-	}
-	return rep
-}
-
-func renderConfig(path string, apply bool) (config.Config, error) {
-	cfg, err := config.LoadFile(path)
-	if err != nil {
-		return cfg, fmt.Errorf("read config failed: %w", err)
-	}
-	if apply && !cfg.Enabled {
-		return cfg, fmt.Errorf("GuardLab is disabled")
-	}
-	return cfg, nil
-}
-
-func cmdRender(apply bool) {
-	unlock := acquireLock(runDir)
-	defer unlock()
-	// A scheduled sync may have finished after the user disabled GuardLab.
-	cfg, err := renderConfig(uciPath, apply)
-	if err != nil {
-		printErr(err.Error())
-		os.Exit(1)
-	}
-	ifaces := resolveWanIfaces(cfg)
-	if len(ifaces) == 0 {
-		printErr("no WAN interface detected; configure wan_ifaces manually")
-		os.Exit(1)
-	}
-	cacheDir := filepath.Join(dataDir, "feeds")
-	allowV4, allowV6 := parseUserList(cfg.Allowlist)
-	blockV4, blockV6 := parseUserList(cfg.Blocklist)
-	feedV4, feedV6 := feeds.LoadMergedFeeds(cacheDir, cfg.Feeds, cfg.CustomFeeds)
-	var geoV4, geoV6 []netip.Prefix
-	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
-		geoV4, geoV6 = feeds.LoadGeoIPForPolicy(cacheDir, cfg.GeoIPCountries, cfg.GeoIPMode)
-	}
-
-	var dyn4, dyn6 []nft.DynamicEntry
-	if apply {
-		for _, e := range listDynamicEntries() {
-			if e.Family == "ipv4" {
-				dyn4 = append(dyn4, e)
-			} else {
-				dyn6 = append(dyn6, e)
+func detectWanPublicIPs() (ips []netip.Addr, verified bool) {
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	add := func(addrs []netip.Addr) {
+		for _, a := range addrs {
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, a)
 			}
 		}
 	}
 
-	plan, err := nft.RenderPlan(nft.RenderInput{
-		Config:    cfg,
-		WanIfaces: ifaces,
-		AllowV4:   allowV4,
-		AllowV6:   allowV6,
-		BlockV4:   blockV4,
-		BlockV6:   blockV6,
-		FeedV4:    feedV4,
-		FeedV6:    feedV6,
-		GeoV4:     geoV4,
-		GeoV6:     geoV6,
-		DynamicV4: dyn4,
-		DynamicV6: dyn6,
-	}, nft.DefaultSetChunkSize)
-	if err != nil {
-		printErr("render failed: " + err.Error())
-		os.Exit(1)
-	}
-
-	rulesPath := filepath.Join(runDir, "rules.nft")
-	if err := feeds.WriteAtomic(rulesPath, []byte(plan.CheckScript)); err != nil {
-		printErr("write rules.nft failed: " + err.Error())
-		os.Exit(1)
-	}
-
-	if err := applyPlan(plan, apply, runNFT); err != nil {
-		printErr(err.Error())
-		os.Exit(1)
-	}
-
-	if apply {
-		if b, err := json.Marshal(map[string]int{
-			"feed_v4": len(feedV4),
-			"feed_v6": len(feedV6),
-			"geo_v4":  len(geoV4),
-			"geo_v6":  len(geoV6),
-		}); err == nil {
-			_ = feeds.WriteAtomic(filepath.Join(runDir, "applied_counts.json"), b)
+	var ubusIfaces []string
+	ubusOKIfaces := make(map[string]bool)
+	addIface := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && s != "lo" && !strings.HasPrefix(s, "tun") && !ubusOKIfaces[s] {
+			ubusOKIfaces[s] = true
+			ubusIfaces = append(ubusIfaces, s)
 		}
 	}
 
-	writeJSON(map[string]any{
-		"ok":          true,
-		"applied":     apply,
-		"rules_path":  rulesPath,
-		"wan_ifaces":  ifaces,
-		"allow_count": len(allowV4) + len(allowV6),
-		"block_count": len(blockV4) + len(blockV6),
-		"feed_v4":     len(feedV4),
-		"feed_v6":     len(feedV6),
-		"geo_v4":      len(geoV4),
-		"geo_v6":      len(geoV6),
+	for _, netName := range []string{"wan", "wan6"} {
+		raw, err := exec.Command("ubus", "call", "network.interface."+netName, "status").Output()
+		if err != nil {
+			continue
+		}
+		add(parseUbusInterfacePublicIPs(raw))
+		var st struct {
+			Up       bool   `json:"up"`
+			L3Device string `json:"l3_device"`
+			Device   string `json:"device"`
+		}
+		if json.Unmarshal(raw, &st) == nil && st.Up {
+			if st.L3Device != "" {
+				addIface(st.L3Device)
+			} else if st.Device != "" {
+				addIface(st.Device)
+			}
+		}
+	}
+
+	var ifaces []string
+	if cfg, err := config.LoadFile(uciPath); err == nil && len(cfg.WanIfaces) > 0 {
+		ifaces = cfg.WanIfaces
+	} else if len(ubusIfaces) > 0 {
+		sort.Strings(ubusIfaces)
+		ifaces = ubusIfaces
+	} else {
+		ifaces = detectWanIfaces()
+	}
+
+	if len(ifaces) == 0 {
+		return nil, false
+	}
+
+	verifiedCount := 0
+	for _, ifc := range ifaces {
+		if raw, err := exec.Command("ip", "-j", "addr", "show", "dev", ifc).Output(); err == nil && json.Valid(raw) {
+			add(parsePublicIPsFromJSON(raw))
+			verifiedCount++
+			continue
+		}
+		if raw, err := exec.Command("ip", "addr", "show", "dev", ifc).Output(); err == nil {
+			add(parsePlainIPAddrShow(raw))
+			verifiedCount++
+			continue
+		}
+		if ubusOKIfaces[ifc] {
+			verifiedCount++
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
 	})
+	return out, verifiedCount > 0
 }
 
-func runNFT(check bool, script string) error {
-	args := []string{"-f", "-"}
-	if check {
-		args = []string{"-c", "-f", "-"}
+func parseUbusInterfacePublicIPs(raw []byte) []netip.Addr {
+	var st struct {
+		Up          *bool `json:"up"`
+		IPv4Address []struct {
+			Address string `json:"address"`
+		} `json:"ipv4-address"`
+		IPv6Address []struct {
+			Address string `json:"address"`
+		} `json:"ipv6-address"`
 	}
-	cmd := exec.Command("nft", args...)
-	cmd.Stdin = strings.NewReader(script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			return err
-		}
-		return fmt.Errorf("%s", msg)
-	}
-	return nil
-}
-
-func applyPlan(plan nft.ApplyPlan, apply bool, execNFT func(check bool, script string) error) error {
-	if err := execNFT(true, plan.CheckScript); err != nil {
-		return fmt.Errorf("nft check failed: %w", err)
-	}
-	if !apply {
+	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil
 	}
-	if err := execNFT(false, plan.SetupScript); err != nil {
-		return fmt.Errorf("nft apply setup failed: %w", err)
+	if st.Up != nil && !*st.Up {
+		return nil
 	}
-	cleanup := func() {
-		_ = execNFT(false, "table inet guardlab\ndelete table inet guardlab\n")
-	}
-	for i, chunk := range plan.ElementChunks {
-		if err := execNFT(false, chunk); err != nil {
-			cleanup()
-			return fmt.Errorf("nft apply batch %d/%d failed: %w", i+1, len(plan.ElementChunks), err)
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	addAddr := func(rawAddr string) {
+		addr, err := parseCleanIP(rawAddr)
+		if err != nil || isNonPublicAddr(addr) {
+			return
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
 		}
 	}
-	if err := execNFT(false, plan.ChainsScript); err != nil {
-		cleanup()
-		return fmt.Errorf("nft apply chains failed: %w", err)
+	for _, item := range st.IPv4Address {
+		addAddr(item.Address)
 	}
-	return nil
+	for _, item := range st.IPv6Address {
+		addAddr(item.Address)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
 }
 
-func cmdStop() {
-	unlock := acquireLock(runDir)
-	defer unlock()
-	if err := stopRules(runDir, exec.Command("nft", "-f", "-")); err != nil {
-		printErr(err.Error())
-		os.Exit(1)
+func parsePlainIPAddrShow(raw []byte) []netip.Addr {
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || (fields[0] != "inet" && fields[0] != "inet6") {
+			continue
+		}
+		scope := ""
+		for i := 2; i < len(fields)-1; i++ {
+			if fields[i] == "scope" {
+				scope = fields[i+1]
+				break
+			}
+		}
+		if scope == "host" || scope == "link" {
+			continue
+		}
+		rawAddr := fields[1]
+		if slash := strings.IndexByte(rawAddr, '/'); slash >= 0 {
+			rawAddr = rawAddr[:slash]
+		}
+		addr, err := parseCleanIP(rawAddr)
+		if err != nil || isNonPublicAddr(addr) {
+			continue
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
 	}
-	writeJSON(map[string]any{"ok": true, "stopped": true})
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
 }
 
-func stopRules(dir string, cmd *exec.Cmd) error {
-	// As in nft.Render, ensure and delete in one transaction. An absent
-	// table is a successful stop without matching localized error text.
-	cmd.Stdin = strings.NewReader("table inet guardlab\ndelete table inet guardlab\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("nft stop failed: %w: %s", err, strings.TrimSpace(string(out)))
+func parsePublicIPsFromJSON(raw []byte) []netip.Addr {
+	var ifaces []struct {
+		AddrInfo []struct {
+			Local string `json:"local"`
+			Scope string `json:"scope"`
+		} `json:"addr_info"`
 	}
-	if err := os.Remove(filepath.Join(dir, "applied_counts.json")); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove applied counts: %w", err)
+	if err := json.Unmarshal(raw, &ifaces); err != nil {
+		return nil
 	}
-	return nil
+	seen := make(map[netip.Addr]bool)
+	var out []netip.Addr
+	for _, ifc := range ifaces {
+		for _, ai := range ifc.AddrInfo {
+			if ai.Scope == "host" || ai.Scope == "link" {
+				continue
+			}
+			addr, err := parseCleanIP(ai.Local)
+			if err != nil || isNonPublicAddr(addr) {
+				continue
+			}
+			if !seen[addr] {
+				seen[addr] = true
+				out = append(out, addr)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
 }
 
-type counterStat struct {
-	Packets int64 `json:"packets"`
-	Bytes   int64 `json:"bytes"`
+func isNonPublicAddr(addr netip.Addr) bool {
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		ulaPrefix.Contains(addr) ||
+		cgnatPrefix.Contains(addr) ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified()
 }
 
-func readCounters() (bool, map[string]counterStat) {
-	raw, err := exec.Command("nft", "-j", "list", "counters", "table", "inet", "guardlab").Output()
-	if err != nil {
-		return false, nil
+func isProtectedAddr(addr netip.Addr, wanIPs []netip.Addr, allowPrefixes []netip.Prefix) (bool, string) {
+	if !addr.IsValid() {
+		return true, "invalid"
+	}
+	a := addr.WithZone("").Unmap()
+	for _, p := range allowPrefixes {
+		if p.Contains(a) {
+			return true, "allowlist"
+		}
+	}
+	if a.IsLoopback() {
+		return true, "loopback"
+	}
+	if a.IsUnspecified() {
+		return true, "unspecified"
+	}
+	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() {
+		return true, "link_local"
+	}
+	if a.IsMulticast() {
+		return true, "multicast"
+	}
+	if ulaPrefix.Contains(a) {
+		return true, "ula"
+	}
+	if a.IsPrivate() {
+		return true, "private"
+	}
+	for _, w := range wanIPs {
+		if w.IsValid() && w.WithZone("").Unmap() == a {
+			return true, "wan_ip"
+		}
+	}
+	return false, ""
+}
+
+func openGeoDB() (*geoip.DB, error) {
+	return geoip.Open(filepath.Join(dataDir, "Country.mmdb"))
+}
+
+func isNginxRunning() bool {
+	if len(listNginxWorkerPIDs()) > 0 {
+		return true
+	}
+	return exec.Command("pidof", "nginx").Run() == nil
+}
+
+func listNginxWorkerPIDs() []int {
+	var pids []int
+	entries, err := os.ReadDir("/proc")
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			pid, err := strconv.Atoi(ent.Name())
+			if err != nil || pid <= 0 {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "cmdline"))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			cmdline := string(bytes.ReplaceAll(raw, []byte{0}, []byte{' '}))
+			if strings.Contains(cmdline, "nginx: worker process") {
+				pids = append(pids, pid)
+			}
+		}
+	}
+	if len(pids) == 0 {
+		if raw, err := exec.Command("pidof", "nginx").Output(); err == nil {
+			for _, tok := range strings.Fields(string(raw)) {
+				if pid, err := strconv.Atoi(tok); err == nil && pid > 0 {
+					pids = append(pids, pid)
+				}
+			}
+		}
+	}
+	sort.Ints(pids)
+	return pids
+}
+
+func msgOrErr(msg string, err error) string {
+	msg = strings.TrimSpace(msg)
+	if msg != "" {
+		return msg
+	}
+	return err.Error()
+}
+
+func isNFTNotFoundError(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "not found") ||
+		strings.Contains(low, "no such element")
+}
+
+func readCounters() (bool, map[string]counterStat, error) {
+	cmd := exec.Command("nft", "-j", "list", "counters", "table", "inet", "guardlab")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = strings.TrimSpace(stdout.String())
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && isNFTNotFoundError(errText) {
+			return false, nil, nil
+		}
+		return false, nil, fmt.Errorf("nft list counters failed: %s", msgOrErr(errText, err))
 	}
 	var doc struct {
 		Nftables []struct {
@@ -397,10 +585,10 @@ func readCounters() (bool, map[string]counterStat) {
 			} `json:"counter"`
 		} `json:"nftables"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return true, map[string]counterStat{}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		return false, nil, fmt.Errorf("parse nft counters JSON: %w", err)
 	}
-	out := map[string]counterStat{}
+	out := make(map[string]counterStat)
 	for _, item := range doc.Nftables {
 		if item.Counter != nil {
 			out[item.Counter.Name] = counterStat{
@@ -409,465 +597,351 @@ func readCounters() (bool, map[string]counterStat) {
 			}
 		}
 	}
-	return true, out
+	return true, out, nil
 }
 
-func cmdStatus() {
-	cfg := mustLoadConfig()
-	active, counters := readCounters()
-	ifaces := resolveWanIfaces(cfg)
-	cacheDir := filepath.Join(dataDir, "feeds")
-	allowV4, allowV6 := parseUserList(cfg.Allowlist)
-	blockV4, blockV6 := parseUserList(cfg.Blocklist)
-	dyn := listDynamicEntries()
-
-	var lastSync map[string]any
-	if b, err := os.ReadFile(filepath.Join(dataDir, "last_sync.json")); err == nil {
-		var m map[string]any
-		if json.Unmarshal(b, &m) == nil {
-			lastSync = m
-		}
-	}
-
-	var appliedCounts map[string]any
-	if b, err := os.ReadFile(filepath.Join(runDir, "applied_counts.json")); err == nil {
-		var m map[string]any
-		if json.Unmarshal(b, &m) == nil {
-			appliedCounts = m
-		}
-	}
-
-	jsonInt := func(m map[string]any, key string) (int, bool) {
-		if m == nil {
-			return 0, false
-		}
-		v, ok := m[key].(float64)
-		return int(v), ok
-	}
-
-	feedV4Count, okFV4 := jsonInt(appliedCounts, "feed_v4")
-	feedV6Count, okFV6 := jsonInt(appliedCounts, "feed_v6")
-	if !okFV4 || !okFV6 {
-		feedV4Count, okFV4 = jsonInt(lastSync, "feed_v4_total")
-		feedV6Count, okFV6 = jsonInt(lastSync, "feed_v6_total")
-	}
-	if !okFV4 || !okFV6 {
-		fv4, fv6 := feeds.LoadMergedFeeds(cacheDir, cfg.Feeds, cfg.CustomFeeds)
-		feedV4Count, feedV6Count = len(fv4), len(fv6)
-	}
-
-	geoV4Count, geoV6Count := 0, 0
-	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
-		v4c, okGV4 := jsonInt(appliedCounts, "geo_v4")
-		v6c, okGV6 := jsonInt(appliedCounts, "geo_v6")
-		if !okGV4 || !okGV6 {
-			v4c, okGV4 = jsonInt(lastSync, "geo_v4_total")
-			v6c, okGV6 = jsonInt(lastSync, "geo_v6_total")
-		}
-		if okGV4 && okGV6 {
-			geoV4Count, geoV6Count = v4c, v6c
-		} else {
-			gv4, gv6 := feeds.LoadMergedGeoIP(cacheDir, cfg.GeoIPCountries)
-			geoV4Count, geoV6Count = len(gv4), len(gv6)
-		}
-	}
-
-	sumPkts := func(names ...string) int64 {
-		var t int64
-		for _, n := range names {
-			t += counters[n].Packets
-		}
-		return t
-	}
-	sumBytes := func(names ...string) int64 {
-		var t int64
-		for _, n := range names {
-			t += counters[n].Bytes
-		}
-		return t
-	}
-
-	writeJSON(map[string]any{
-		"ok":            true,
-		"version":       appVersion,
-		"enabled":       cfg.Enabled,
-		"active":        active,
-		"wan_ifaces":    ifaces,
-		"geoip_mode":    cfg.GeoIPMode,
-		"antiscan":      cfg.AntiScanEnabled,
-		"allow_v4":      len(allowV4),
-		"allow_v6":      len(allowV6),
-		"block_v4":      len(blockV4),
-		"block_v6":      len(blockV6),
-		"feed_v4":       feedV4Count,
-		"feed_v6":       feedV6Count,
-		"geo_v4":        geoV4Count,
-		"geo_v6":        geoV6Count,
-		"dynamic_count": len(dyn),
-		"stats": map[string]any{
-			"allow_packets":   sumPkts("cnt_allow_v4", "cnt_allow_v6"),
-			"block_packets":   sumPkts("cnt_block_v4", "cnt_block_v6"),
-			"dynamic_packets": sumPkts("cnt_dynamic_v4", "cnt_dynamic_v6"),
-			"feed_packets":    sumPkts("cnt_feed_v4", "cnt_feed_v6"),
-			"geo_packets":     sumPkts("cnt_geo_v4", "cnt_geo_v6"),
-			"scan_packets":    sumPkts("cnt_scan_v4", "cnt_scan_v6"),
-			"total_dropped_packets": sumPkts(
-				"cnt_block_v4", "cnt_block_v6",
-				"cnt_dynamic_v4", "cnt_dynamic_v6",
-				"cnt_feed_v4", "cnt_feed_v6",
-				"cnt_geo_v4", "cnt_geo_v6",
-				"cnt_scan_v4", "cnt_scan_v6",
-			),
-			"total_dropped_bytes": sumBytes(
-				"cnt_block_v4", "cnt_block_v6",
-				"cnt_dynamic_v4", "cnt_dynamic_v6",
-				"cnt_feed_v4", "cnt_feed_v6",
-				"cnt_geo_v4", "cnt_geo_v6",
-				"cnt_scan_v4", "cnt_scan_v6",
-			),
-		},
-		"last_sync": lastSync,
-	})
+func hasGuardlabTable() bool {
+	active, _, err := readCounters()
+	return err == nil && active
 }
 
-func listDynamicEntries() []nft.DynamicEntry {
+func listSetEntries(setName, family string) ([]nft.DynamicEntry, error) {
+	cmd := exec.Command("nft", "-j", "list", "set", "inet", "guardlab", setName)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("nft list set %s failed: %s", setName, msgOrErr(errText, err))
+	}
+	var doc struct {
+		Nftables []struct {
+			Set *struct {
+				Elem []json.RawMessage `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		return nil, fmt.Errorf("parse nft set %s JSON: %w", setName, err)
+	}
 	var out []nft.DynamicEntry
-	for _, spec := range []struct {
-		setName string
-		family  string
-	}{
-		{"dynamic_v4", "ipv4"},
-		{"dynamic_v6", "ipv6"},
-	} {
-		raw, err := exec.Command("nft", "-j", "list", "set", "inet", "guardlab", spec.setName).Output()
-		if err != nil {
+	for _, item := range doc.Nftables {
+		if item.Set == nil {
 			continue
 		}
-		var doc struct {
-			Nftables []struct {
-				Set *struct {
-					Elem []json.RawMessage `json:"elem"`
-				} `json:"set"`
-			} `json:"nftables"`
-		}
-		if json.Unmarshal(raw, &doc) != nil {
-			continue
-		}
-		for _, item := range doc.Nftables {
-			if item.Set == nil {
+		for _, el := range item.Set.Elem {
+			var obj struct {
+				Elem struct {
+					Val     string  `json:"val"`
+					Expires float64 `json:"expires"`
+					Timeout float64 `json:"timeout"`
+				} `json:"elem"`
+			}
+			if json.Unmarshal(el, &obj) == nil && obj.Elem.Val != "" {
+				exp := int64(obj.Elem.Expires)
+				if exp == 0 {
+					exp = int64(obj.Elem.Timeout)
+				}
+				out = append(out, nft.DynamicEntry{
+					IP:         obj.Elem.Val,
+					Family:     family,
+					ExpiresSec: exp,
+				})
 				continue
 			}
-			for _, el := range item.Set.Elem {
-				var obj struct {
-					Elem struct {
-						Val     string  `json:"val"`
-						Expires float64 `json:"expires"`
-						Timeout float64 `json:"timeout"`
-					} `json:"elem"`
-				}
-				if json.Unmarshal(el, &obj) == nil && obj.Elem.Val != "" {
-					exp := int64(obj.Elem.Expires)
-					if exp == 0 {
-						exp = int64(obj.Elem.Timeout)
-					}
-					out = append(out, nft.DynamicEntry{
-						IP:         obj.Elem.Val,
-						Family:     spec.family,
-						ExpiresSec: exp,
-					})
-					continue
-				}
-				var plain string
-				if json.Unmarshal(el, &plain) == nil && plain != "" {
-					out = append(out, nft.DynamicEntry{
-						IP:     plain,
-						Family: spec.family,
-					})
-				}
+			var plain string
+			if json.Unmarshal(el, &plain) == nil && plain != "" {
+				out = append(out, nft.DynamicEntry{
+					IP:     plain,
+					Family: family,
+				})
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-func cmdDynamicList() {
-	entries := listDynamicEntries()
-	if entries == nil {
-		entries = []nft.DynamicEntry{}
-	}
-	db := openGeoDB()
-	for i := range entries {
-		entries[i].Country = db.LookupLabel(entries[i].IP)
-	}
-	writeJSON(map[string]any{"ok": true, "entries": entries})
-}
-
-func cmdUnban(rawIP string) {
-	unlock := acquireLock(runDir)
-	defer unlock()
-	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+func listFirewallDynamicEntries() (scanV4, scanV6, nginxV4, nginxV6 []nft.DynamicEntry, err error) {
+	active, _, err := readCounters()
 	if err != nil {
-		printErr("invalid IP address: " + rawIP)
-		os.Exit(1)
+		return nil, nil, nil, nil, err
 	}
-	addr = addr.Unmap()
-	setName := "dynamic_v4"
+	if !active {
+		return nil, nil, nil, nil, nil
+	}
+	if scanV4, err = listSetEntries("dynamic_v4", "ipv4"); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if scanV6, err = listSetEntries("dynamic_v6", "ipv6"); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if nginxV4, err = listSetEntries("nginx_ban_v4", "ipv4"); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if nginxV6, err = listSetEntries("nginx_ban_v6", "ipv6"); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return scanV4, scanV6, nginxV4, nginxV6, nil
+}
+
+func queryWatchIPC(sockPath string, req any, resp any) bool {
+	conn, err := net.DialTimeout("unix", sockPath, 800*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	b, err := json.Marshal(req)
+	if err != nil {
+		return false
+	}
+	b = append(b, '\n')
+	if _, err := conn.Write(b); err != nil {
+		return false
+	}
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	if !scanner.Scan() {
+		return false
+	}
+	return json.Unmarshal(scanner.Bytes(), resp) == nil
+}
+
+func fetchWatchStats() (watch.Stats, error) {
+	var resp struct {
+		OK    bool        `json:"ok"`
+		Error string      `json:"error"`
+		Stats watch.Stats `json:"stats"`
+	}
+	if !queryWatchIPC(watchSockPath(), map[string]any{"op": "stats"}, &resp) {
+		return watch.Stats{WanIPs: []string{}}, fmt.Errorf("watch daemon unreachable")
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if msg == "" {
+			msg = "watch stats query failed"
+		}
+		return watch.Stats{WanIPs: []string{}}, errors.New(msg)
+	}
+	if resp.Stats.WanIPs == nil {
+		resp.Stats.WanIPs = []string{}
+	}
+	return resp.Stats, nil
+}
+
+func fetchWatchEvents(limit int) ([]watch.SecEvent, error) {
+	var resp struct {
+		OK     bool             `json:"ok"`
+		Error  string           `json:"error"`
+		Events []watch.SecEvent `json:"events"`
+	}
+	if !queryWatchIPC(watchSockPath(), map[string]any{"op": "events", "limit": limit}, &resp) {
+		return []watch.SecEvent{}, fmt.Errorf("watch daemon unreachable")
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if msg == "" {
+			msg = "watch events query failed"
+		}
+		return []watch.SecEvent{}, errors.New(msg)
+	}
+	if resp.Events == nil {
+		return []watch.SecEvent{}, nil
+	}
+	return resp.Events, nil
+}
+
+func fetchWatchBans() ([]watch.BanRecord, error) {
+	var resp struct {
+		OK    bool              `json:"ok"`
+		Error string            `json:"error"`
+		Bans  []watch.BanRecord `json:"bans"`
+	}
+	if !queryWatchIPC(watchSockPath(), map[string]any{"op": "bans"}, &resp) {
+		return []watch.BanRecord{}, fmt.Errorf("watch daemon unreachable")
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if msg == "" {
+			msg = "watch bans query failed"
+		}
+		return []watch.BanRecord{}, errors.New(msg)
+	}
+	if resp.Bans == nil {
+		return []watch.BanRecord{}, nil
+	}
+	return resp.Bans, nil
+}
+
+func runNFT(check bool, script string) error {
+	args := []string{"-f", "-"}
+	if check {
+		args = []string{"-c", "-f", "-"}
+	}
+	cmd := exec.Command("nft", args...)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s", msgOrErr(string(out), err))
+	}
+	return nil
+}
+
+func runNginxTest() error {
+	out, err := exec.Command("nginx", "-t", "-c", "/etc/nginx/uci.conf", "-g", "daemon off;").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s", msgOrErr(string(out), err))
+	}
+	return nil
+}
+
+func runNginxReload() error {
+	out, err := exec.Command("/etc/init.d/nginx", "reload").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s", msgOrErr(string(out), err))
+	}
+	return nil
+}
+
+func runNginxInitLan() error {
+	out, err := exec.Command("nginx-util", "init_lan").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s", msgOrErr(string(out), err))
+	}
+	return nil
+}
+
+func buildEntryDeps() entry.Deps {
+	var configuredPorts []int
+	if cfg, err := config.LoadFile(uciPath); err == nil {
+		for _, s := range cfg.Sites {
+			if s.Enabled && s.ListenPort > 0 {
+				configuredPorts = append(configuredPorts, s.ListenPort)
+			}
+		}
+	}
+	var appliedPorts []int
+	if st, err := apply.LoadState(statePath()); err == nil {
+		for _, s := range st.Nginx.AppliedSites {
+			if s.State == apply.SiteStateApplied && s.ListenPort > 0 {
+				appliedPorts = append(appliedPorts, s.ListenPort)
+			}
+		}
+		for _, pStr := range st.Nginx.AppliedAutoExemptPorts {
+			if p, err := strconv.Atoi(strings.TrimSpace(pStr)); err == nil && p > 0 {
+				appliedPorts = append(appliedPorts, p)
+			}
+		}
+	}
+	return entry.Deps{
+		NginxUCIPath:    nginxUCIPath,
+		PendingPath:     entryPendingPath(),
+		ResultPath:      entryResultPath(),
+		ProofPath:       entryProofPath(),
+		LocationsPath:   entryLocationsPath(),
+		TimeoutSec:      entry.DefaultTimeoutSec,
+		ConfiguredPorts: configuredPorts,
+		AppliedPorts:    appliedPorts,
+		ValidateCert: func(certPath, keyPath string) error {
+			info, err := certs.ValidatePairUsable(certPath, keyPath)
+			if err != nil {
+				code := "INVALID_CERT"
+				if info.Expired {
+					code = "CERT_EXPIRED"
+				} else if info.NotYetValid {
+					code = "CERT_NOT_YET_VALID"
+				}
+				return &entry.EntryError{
+					Code:    code,
+					Field:   "cert_path",
+					Message: err.Error(),
+				}
+			}
+			return nil
+		},
+		Lock:       tryLockFunc(runDir, nginxLockName),
+		RunInitLan: runNginxInitLan,
+		RunTest:    runNginxTest,
+		RunReload:  runNginxReload,
+		VerifyListeners: func(e config.LuciEntryConfig) error {
+			return retryUntil(3*time.Second, 100*time.Millisecond, func() error {
+				return entry.VerifyProcListeners(e, "/proc/net/tcp", "/proc/net/tcp6")
+			})
+		},
+		StartWatchdog: startEntryWatchdog,
+	}
+}
+
+func startEntryWatchdog(txID string, deadlineUnix int64) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return fmt.Errorf("create run dir: %w", err)
+	}
+	readyPath := filepath.Join(runDir, fmt.Sprintf(".entry-watchdog-%s.ready", txID))
+	_ = os.Remove(readyPath)
+	defer func() { _ = os.Remove(readyPath) }()
+
+	cmd := exec.Command(
+		exe,
+		"entry-watchdog",
+		"--tx", txID,
+		"--deadline", strconv.FormatInt(deadlineUnix, 10),
+		"--ready-file", readyPath,
+	)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	detachCmd(cmd)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start watchdog: %w", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(readyPath); err == nil && strings.TrimSpace(string(b)) == txID {
+			_ = cmd.Process.Release()
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+	return fmt.Errorf("watchdog did not become ready within 3s")
+}
+
+func banSetForFamily(source string, isV6 bool) string {
+	if source == "scan" {
+		if isV6 {
+			return "dynamic_v6"
+		}
+		return "dynamic_v4"
+	}
+	if isV6 {
+		return "nginx_ban_v6"
+	}
+	return "nginx_ban_v4"
+}
+
+func unbanTargets(rawIP string) ([]string, error) {
+	addr, err := parseCleanIP(rawIP)
+	if err != nil {
+		return nil, err
+	}
 	if addr.Is6() {
-		setName = "dynamic_v6"
+		return []string{"dynamic_v6", "nginx_ban_v6"}, nil
 	}
-	out, err := exec.Command("nft", "delete", "element", "inet", "guardlab", setName, fmt.Sprintf("{ %s }", addr.String())).CombinedOutput()
-	if err != nil {
-		printErr("unban failed: " + strings.TrimSpace(string(out)))
-		os.Exit(1)
-	}
-	writeJSON(map[string]any{"ok": true, "ip": addr.String()})
+	return []string{"dynamic_v4", "nginx_ban_v4"}, nil
 }
 
-func cmdBan(rawIP string, timeoutSec int) {
-	unlock := acquireLock(runDir)
-	defer unlock()
-	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
-		printErr("invalid IP address: " + rawIP)
-		os.Exit(1)
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
 	}
-	addr = addr.Unmap()
-	setName := "dynamic_v4"
-	if addr.Is6() {
-		setName = "dynamic_v6"
-	}
-	elem := fmt.Sprintf("{ %s timeout %ds }", addr.String(), timeoutSec)
-	out, err := exec.Command("nft", "add", "element", "inet", "guardlab", setName, elem).CombinedOutput()
-	if err != nil {
-		printErr("ban failed: " + strings.TrimSpace(string(out)))
-		os.Exit(1)
-	}
-	writeJSON(map[string]any{"ok": true, "ip": addr.String(), "timeout": timeoutSec})
-}
-
-var (
-	reTag   = regexp.MustCompile(`guardlab:([a-z]+)`)
-	reKV    = regexp.MustCompile(`\b(IN|SRC|DST|PROTO|SPT|DPT)=([^\s]+)`)
-	reStamp = regexp.MustCompile(`^(?:[A-Z][a-z]{2}\s+)?([A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+)`)
-)
-
-func cmdLogs(limit int) {
-	type reasonRow struct {
-		Reason    string `json:"reason"`
-		Count     int    `json:"count"`
-		UniqueIPs int    `json:"unique_ips"`
-		LastTime  string `json:"last_time"`
-	}
-	type countryRow struct {
-		Country   string `json:"country"`
-		Count     int    `json:"count"`
-		UniqueIPs int    `json:"unique_ips"`
-		LastTime  string `json:"last_time"`
-	}
-	type portRow struct {
-		Proto     string `json:"proto"`
-		Port      string `json:"port"`
-		Count     int    `json:"count"`
-		UniqueIPs int    `json:"unique_ips"`
-		LastTime  string `json:"last_time"`
-	}
-
-	emptyResp := func() {
-		writeJSON(map[string]any{
-			"ok":           true,
-			"total_events": 0,
-			"unique_ips":   0,
-			"by_reason":    []reasonRow{},
-			"by_country":   []countryRow{},
-			"by_port":      []portRow{},
-		})
-	}
-
-	raw, err := exec.Command("logread", "-e", "guardlab:").Output()
-	if err != nil {
-		emptyResp()
-		return
-	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	const maxScan = 2000
-	startIdx := 0
-	if len(lines) > maxScan {
-		startIdx = len(lines) - maxScan
-	}
-
-	db := openGeoDB()
-	ipCountryCache := map[string]string{}
-	lookupCountry := func(ip string) string {
-		if c, ok := ipCountryCache[ip]; ok {
-			return c
-		}
-		c := db.LookupLabel(ip)
-		ipCountryCache[ip] = c
-		return c
-	}
-
-	type agg struct {
-		count    int
-		ips      map[string]struct{}
-		lastTime string
-	}
-	addAgg := func(m map[string]*agg, key, ip, ts string) {
-		a := m[key]
-		if a == nil {
-			a = &agg{ips: map[string]struct{}{}}
-			m[key] = a
-		}
-		a.count++
-		if ip != "" {
-			a.ips[ip] = struct{}{}
-		}
-		if ts != "" {
-			a.lastTime = ts
-		}
-	}
-
-	totalEvents := 0
-	allIPs := map[string]struct{}{}
-	reasonAgg := map[string]*agg{}
-	countryAgg := map[string]*agg{}
-	portAgg := map[string]*agg{}
-
-	formatLogTimestamp := func(raw string) string {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return ""
-		}
-		for _, layout := range []string{
-			"Jan _2 15:04:05 2006",
-			"Jan _2 15:04:05",
-		} {
-			if t, err := time.Parse(layout, raw); err == nil {
-				return t.Format("01-02 15:04:05")
-			}
-		}
-		return raw
-	}
-
-	for i := startIdx; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-		var ts, reason, src, proto, dpt string
-		if m := reStamp.FindStringSubmatch(line); len(m) == 2 {
-			ts = formatLogTimestamp(m[1])
-		}
-		if m := reTag.FindStringSubmatch(line); len(m) == 2 {
-			reason = m[1]
-		}
-		for _, m := range reKV.FindAllStringSubmatch(line, -1) {
-			switch m[1] {
-			case "SRC":
-				src = m[2]
-			case "PROTO":
-				proto = m[2]
-			case "DPT":
-				dpt = m[2]
-			}
-		}
-		if src == "" {
-			continue
-		}
-		totalEvents++
-		allIPs[src] = struct{}{}
-		if reason == "" {
-			reason = "other"
-		}
-		addAgg(reasonAgg, reason, src, ts)
-		addAgg(countryAgg, lookupCountry(src), src, ts)
-		if dpt != "" {
-			p := proto
-			if p == "" {
-				p = "-"
-			}
-			addAgg(portAgg, p+"/"+dpt, src, ts)
-		}
-	}
-
-	byReason := make([]reasonRow, 0, len(reasonAgg))
-	for k, a := range reasonAgg {
-		byReason = append(byReason, reasonRow{
-			Reason:    k,
-			Count:     a.count,
-			UniqueIPs: len(a.ips),
-			LastTime:  a.lastTime,
-		})
-	}
-	sort.Slice(byReason, func(i, j int) bool {
-		if byReason[i].Count != byReason[j].Count {
-			return byReason[i].Count > byReason[j].Count
-		}
-		return byReason[i].Reason < byReason[j].Reason
-	})
-
-	byCountry := make([]countryRow, 0, len(countryAgg))
-	for k, a := range countryAgg {
-		byCountry = append(byCountry, countryRow{
-			Country:   k,
-			Count:     a.count,
-			UniqueIPs: len(a.ips),
-			LastTime:  a.lastTime,
-		})
-	}
-	sort.Slice(byCountry, func(i, j int) bool {
-		if byCountry[i].Count != byCountry[j].Count {
-			return byCountry[i].Count > byCountry[j].Count
-		}
-		return byCountry[i].Country < byCountry[j].Country
-	})
-	if len(byCountry) > 15 {
-		byCountry = byCountry[:15]
-	}
-
-	byPort := make([]portRow, 0, len(portAgg))
-	for k, a := range portAgg {
-		parts := strings.SplitN(k, "/", 2)
-		proto, port := "-", k
-		if len(parts) == 2 {
-			proto, port = parts[0], parts[1]
-		}
-		byPort = append(byPort, portRow{
-			Proto:     proto,
-			Port:      port,
-			Count:     a.count,
-			UniqueIPs: len(a.ips),
-			LastTime:  a.lastTime,
-		})
-	}
-	sort.Slice(byPort, func(i, j int) bool {
-		if byPort[i].Count != byPort[j].Count {
-			return byPort[i].Count > byPort[j].Count
-		}
-		return byPort[i].Port < byPort[j].Port
-	})
-	if len(byPort) > 15 {
-		byPort = byPort[:15]
-	}
-
-	_ = limit
-	writeJSON(map[string]any{
-		"ok":           true,
-		"total_events": totalEvents,
-		"unique_ips":   len(allIPs),
-		"by_reason":    byReason,
-		"by_country":   byCountry,
-		"by_port":      byPort,
-	})
-}
-
-func writeJSON(v any) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	_, _ = os.Stdout.Write(buf.Bytes())
-}
-
-func printErr(msg string) {
-	writeJSON(map[string]any{"ok": false, "error": msg})
+	return s
 }
