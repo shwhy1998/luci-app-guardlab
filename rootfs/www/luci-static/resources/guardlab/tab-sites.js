@@ -164,7 +164,7 @@ return baseclass.extend({
 
 		o = s.taboption('basic', form.Value, 'listen_port', '监听端口', '范围 1–65535，不可与 LuCI HTTP/HTTPS 端口冲突。');
 		o.datatype = 'range(1,65535)';
-		o.default = '8443';
+		o.placeholder = '如 8443';
 		o.rmempty = false;
 		o.validate = function(section_id, value) {
 			var p = Number(String(value || '').trim());
