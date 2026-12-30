@@ -247,10 +247,19 @@ return baseclass.extend({
 			if (!value || value.indexOf('idx:') !== 0) return;
 			var cert = certs[Number(value.slice(4))];
 			if (!cert) return;
-			var certEl = certPathOpt.getUIElement(section_id);
-			var keyEl = keyPathOpt.getUIElement(section_id);
-			if (certEl) certEl.setValue(cert.cert_path || '');
-			if (keyEl) keyEl.setValue(cert.key_path || '');
+			var sec = this.section;
+			var certEl = (sec && sec.getUIElement) ? sec.getUIElement(section_id, 'cert_path') : certPathOpt.getUIElement(section_id);
+			var keyEl = (sec && sec.getUIElement) ? sec.getUIElement(section_id, 'key_path') : keyPathOpt.getUIElement(section_id);
+			if (certEl) {
+				certEl.setValue(cert.cert_path || '');
+				if (typeof certEl.triggerValidation === 'function')
+					certEl.triggerValidation();
+			}
+			if (keyEl) {
+				keyEl.setValue(cert.key_path || '');
+				if (typeof keyEl.triggerValidation === 'function')
+					keyEl.triggerValidation();
+			}
 		};
 
 		o = s.taboption('basic', form.Flag, 'hsts', '启用 HSTS', '发送 Strict-Transport-Security 响应头（max-age=31536000）。');
