@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.0.0 (2026-12-30)
+
+### 新增
+- 反向代理单文件管理（`/etc/nginx/conf.d/guardlab.conf`）：支持 HTTP/HTTPS 与 WebSocket、多域名/通配符、ACME 证书只读发现与配对校验、TLS 1.2/1.3 与 HTTP/2、未知 SNI 拒绝握手、三态访问范围（仅局域网 / 仅白名单 / 公开访问）、固定 DDNS 直连转发头（覆盖 `X-Real-IP` / `X-Forwarded-For` 为 `$remote_addr` 并清除客户端 `Forwarded`）、站点级限流与敏感路径探测拦截。
+- 实时联动守护 `guardlab-ctl watch`：支持探测快封与异常状态码突发封禁（关闭联动时 0 常驻进程），硬编码豁免回环、内网、白名单与动态 WAN 公网 IP 以防 NAT 回流误封。
+- 受控 LuCI 管理入口：直接读写系统 `/etc/config/nginx` 的 `_lan` / `_redirect2ssl`（与反代端口双向隔离），引入 90 秒设备端限时确认与断电可恢复自动回滚机制。
+- 按端口 GeoIP 规则（`geo_rule`）：支持针对指定协议/端口单独配置国家/地区允许或拒绝策略，与全局 GeoIP 独立共存。
+- 100% 原生 LuCI 五页签界面：**概览 / 反向代理 / 入站防护 / 安全事件 / 管理入口**。
+
+### 修改
+- 后端重构为单一应用协调器（`reconcile`）按模块差异执行，拆分轻量分域 RPCD 接口与文件锁（`reconcile.lock` / `guardlab.lock` / `nginx.lock` / `sync.lock`）。
+- 规则更新与订阅同步改为同盘暂存、按源原子发布，发布前复核 UCI 版本避免下载期间配置变更导致脏写；MMDB 跳过下载时保留上次成功时间；DROPv6 严格过滤 IPv4 条目。
+
+### 移除
+- 移除 v0.1.x 旧版 UCI 字段、旧 RPCD 方法与旧 CLI 兼容层。V2 不提供跨版本自动迁移；从 v0.1.x 切换须先卸载旧包并确认无残留后再全新安装，切换期间原有防护与反代会短暂中断。
+
+### 修复
+- HTTPS 497→307 跳转改由命名 `@gl_https` 校验已配置域名/通配符并保留路径编码、查询参数与端口，未匹配域名返回 444。
+- GeoIP 全局与按端口允许集合强制重填并计入内存预算；刷新规则链后按历史集合差集 `destroy set` 清理失效 `gr_*` 集合；规则优先级变更计入防火墙哈希。
+- 概览新增 `firewall.geo_rules_enabled` 同步展示按端口地区规则启用数；防护页拆分全局/按端口缺库告警、强制非空并以 LuCI 原生行内提示报错且保留草稿；`cmdFeeds` 缓存缺失或地址族不匹配时返回 `unavailable` 与零计数。
+- 自定义订阅 URL 校验失败时隐藏地址与凭据，规范化时仅将协议名转为小写。
+- `watch` 封禁队列改为取得 `guardlab.lock` 后再复核模式、站点、规则、豁免与截止时间，并取消剩余 TTL 的 60 秒下限，防止解封后旧任务复封。
+- `ReconcileDeps.LockReconcile` 串行化 `state.json` 读写，`cmdStop` 先释放防火墙锁再通知 watch IPC。
+- Go 定时同步与 APK 卸载钩子精确匹配 GuardLab crontab 任务，保留权限与其他任务并原子替换，拒绝改写符号链接。
+
 ## v0.1.4 (2026-12-29)
 
 ### 修复

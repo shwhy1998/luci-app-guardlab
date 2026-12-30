@@ -1,31 +1,36 @@
 # luci-app-guardlab
 
-面向 OpenWrt / ImmortalWrt 25.12+（`x86_64` / `apk`）的轻量级 WAN 入站防火墙插件，基于原生 `nftables`（独立 `table inet guardlab`）与零外部依赖 Go 核心工具 `guardlab-ctl`，可与 `luci-app-dnslab` 和 `luci-app-proxylab` 无冲突共存。
+面向 OpenWrt / ImmortalWrt 25.12+（`x86_64` / `apk`）的轻量级 WAN 入站防火墙、反向代理与 LuCI 管理入口插件。采用纯 Go 标准库核心工具 `guardlab-ctl`、独立 `table inet guardlab`、受管系统 Nginx 配置 `/etc/nginx/conf.d/guardlab.conf`、可选 `procd` 联动进程 `watch` 及 100% 原生 LuCI 五页签界面，可与 `luci-app-dnslab` 和 `luci-app-proxylab` 无冲突共存。
 
 ## 核心特性
 
-- **WAN 入站防护**：在连接跟踪前由 `raw_prerouting` 拦截畸形 TCP 报文及命中封禁规则的纯 SYN，再由 `input` / `forward` 对 WAN 入站的 `ct state new` 流量执行防护策略。局域网出站流量不受影响。
-- **威胁情报**：默认订阅 LittleJake 全量聚合和 Spamhaus DROPv6，支持自定义纯文本订阅 URL。同步时优先走本地代理，失败后回退直连。订阅或 GeoIP 数据下载、校验失败时保留原有可用缓存。
-- **内核级动态防扫描**：对未豁免的 WAN 新建入站流量按源 IP 限速。默认按每分钟 90 个包的速率补充令牌，允许突发 15 个包，超限封禁 1 小时。阈值和时间窗口用于换算速率，不按固定窗口计数。支持一键解封或转入永久黑名单。
-- **离线 GeoIP 归属地与区域策略**：内置纯 Go 零依赖 MMDB 解析器，自动同步 MaxMind `GeoLite2-Country.mmdb` 为动态封禁与拦截统计标注归属地区；同时支持按国家/地区配置入站放行或封禁策略。
-- **完整安全护栏与端口豁免**：自动放行回环、RFC1918/ULA、IPv6 NDP/PMTU 与 DHCPv6；支持永久白名单（最高优先）、永久黑名单及业务端口豁免（如 `both/51798`、`udp/500`、`udp/4500`）。
-- **100% 原生 LuCI 界面**：五页签布局（概览 / 防护策略 / 黑白名单 / 动态封禁 / 拦截统计），低频高级项折叠收纳，拦截统计按规则、来源地区与目标端口表格汇总。
+- **WAN 入站防护**：在连接跟踪前由 `raw_prerouting`（`priority raw - 5`）拦截畸形 TCP 标志位扫描及命中黑名单、威胁情报和动态封禁的纯 SYN；再由 `input` / `forward`（`priority filter - 5`）对 WAN 新建入站连接执行防护策略，不干扰局域网出站流量。
+- **威胁情报与离线 GeoIP**：默认订阅 LittleJake 全量聚合（V4+V6）与 Spamhaus DROPv6，支持自定义 HTTP(S) 订阅与每日定时同步；内置纯 Go MMDB 解析器读取 `GeoLite2-Country.mmdb` 提供中文地区识别；支持全局与按端口（`geo_rule`）双模式地区过滤。下载或校验失败时保留原有可用缓存。
+- **防扫描与端口豁免**：对未豁免的 WAN 新建入站流量按源 IP 限速并写入动态封禁集合。支持手动配置协议/端口豁免（如 `udp/500`、`udp/4500`、`both/51798`），以及自动豁免已确认生效的非局域网反向代理 TCP 端口（豁免仅跳过防扫描阶段，不绕过黑名单/情报/联动封禁）。
+- **DDNS 直连反向代理**：单文件原子管理 `/etc/nginx/conf.d/guardlab.conf`，支持 HTTP/HTTPS 与 WebSocket、多域名/通配符、ACME 证书只读发现与配对校验、TLS 1.2/1.3 与 HTTP/2、未知 SNI 拒绝握手、命名 `@gl_https` 497→307 跳转（校验已配域名，保留路径编码、查询参数与端口）、三态访问范围（仅局域网 / 仅白名单 / 公开访问）、站点级限流与敏感路径探测拦截。统一按直连策略处理转发头（`X-Real-IP` / `X-Forwarded-For` 写 `$remote_addr`，`Host` / `X-Forwarded-Host` 写 `$http_host`，`X-Forwarded-Proto` 写 `$scheme`，`X-Forwarded-Port` 写 `$server_port`，清除客户端自带 `Forwarded`）。
+- **实时联动封禁（可选）**：仅在联动开启时由 `procd` 托管单个 `guardlab-ctl watch` 进程（关闭时 0 常驻进程），通过 Unix socket 接收受限脱敏事件，支持敏感路径探测快封与异常状态码突发封禁。硬编码最高优先豁免回环、RFC1918/ULA、链路本地、永久白名单与路由器动态 WAN 公网 IP（防内网 DDNS 回流误封）。
+- **受控 LuCI 管理入口**：通过原生 `/etc/config/nginx` 的 `_lan` 与 `_redirect2ssl` 管理监听地址、IPv6、HTTP/HTTPS、局域网限制与跳转（与反代站点端口双向隔离）。变更采用 90 秒设备端限时确认机制，超时、取消或未确认中断时自动恢复旧入口并核验。
+- **100% 原生 LuCI 五页签**：**概览 / 反向代理 / 入站防护 / 安全事件 / 管理入口**，无自定义皮肤、无构建链。
 
-## 安装
+## 安装与升级边界
 
-在 GitHub Releases 下载最新 `.apk` 后安装：
+> **重要**：GuardLab V2 为全新架构设计，**与 v0.1.x 不兼容**。不保留旧版 UCI 配置、旧 RPCD 方法或旧 CLI 兼容层，不提供跨版本自动迁移。
+
+从 v0.1.x 切换时，请先备份所需信息、核实管理入口与恢复通道，**卸载旧包并确认无残留规则或同名反代文件后再全新安装 V2**（切换期间旧防护和反代会短暂中断）。
+
+运行依赖：`luci-base`、`rpcd-mod-ucode`、`ca-bundle`、`nginx`（需支持 SSL/TLS）。从 GitHub Releases 下载对应 `.apk` 后安装：
 
 ```sh
 apk update && apk add --allow-untrusted ./luci-app-guardlab_*.apk
 ```
 
-安装后默认处于停用状态，进入 LuCI **服务 → GuardLab → 防护策略** 启用并保存应用即可。停用期间可手动同步缓存，GuardLab 不会应用防护规则。
+全新安装默认停用入站防火墙、站点列表为空且不修改现有 LuCI 管理入口。进入 LuCI **服务 → GuardLab** 按需配置站点、豁免、情报和联动后应用即可。
 
 ## GeoIP 同步与排查
 
-「仅放行指定国家」分别检查 IPv4 和 IPv6。若某个国家缺少可用的 IPv4 网段，GuardLab 会跳过整个 IPv4 地区限制，避免误拦允许访问的国家。IPv6 数据完整时仍按策略过滤，其他防护规则照常生效。总览会提示未生效的地址族。请检查两位国家代码，重新同步并应用后确认提示消失。
-
-归属地数据库用于显示来源地区，与入站过滤使用的国家网段列表独立更新。更新失败时，「上次同步」会提示是否仍有可用旧库。
+- 「仅允许指定地区」模式按 IPv4、IPv6 分别检查所选国家的网段缓存。若某一地址族缺少可用数据，GuardLab 会跳过该族的地区限制并在概览提示，避免误拦允许访问的地区；其余防护规则照常生效。
+- 全局地区过滤与按端口地区规则（`geo_rule`）独立配置并在概览同行展示启用状态；公网端口放行仍由系统 `fw4` 管理。
+- 归属地数据库（`GeoLite2-Country.mmdb`）用于展示封禁来源地区，与入站过滤使用的国家网段列表独立更新。
 
 ## 许可证
 
