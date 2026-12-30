@@ -52,7 +52,7 @@ func main() {
 		pkgArch  = flag.String("arch", "x86_64", "package architecture")
 		pkgDesc  = flag.String("desc", "OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard", "package description")
 		pkgLic   = flag.String("license", "MIT", "package license")
-		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle nginx", "space-separated dependencies")
+		depends  = flag.String("depends", "luci-base rpcd-mod-ucode ca-bundle nftables-json nginx", "space-separated dependencies")
 	)
 	flag.Parse()
 

@@ -18,7 +18,7 @@
 
 从 v0.1.x 切换时，请先备份所需信息、核实管理入口与恢复通道，**卸载旧包并确认无残留规则或同名反代文件后再全新安装 V2**（切换期间旧防护和反代会短暂中断）。
 
-运行依赖：`luci-base`、`rpcd-mod-ucode`、`ca-bundle`、`nginx`（需支持 SSL/TLS）。从 GitHub Releases 下载对应 `.apk` 后安装：
+运行依赖：`luci-base`、`rpcd-mod-ucode`、`ca-bundle`、`nftables-json`、`nginx`（OpenWrt 25.12 默认解析为 `nginx-ssl` 并自动带入 `nginx-ssl-util`；兼容已安装 `nginx-full` 的环境）。「管理入口」页签依赖由 `luci-nginx` 托管 LuCI（本插件不会静默替换系统 `uhttpd`）。从 GitHub Releases 下载对应 `.apk` 后安装：
 
 ```sh
 apk update && apk add --allow-untrusted ./luci-app-guardlab_*.apk

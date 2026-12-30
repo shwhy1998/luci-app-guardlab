@@ -7,7 +7,7 @@ PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_ARCH="${PKG_ARCH:-x86_64}"
 PKG_DESC="OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard"
 PKG_LICENSE="MIT"
-PKG_DEPENDS="luci-base rpcd-mod-ucode ca-bundle nginx"
+PKG_DEPENDS="luci-base rpcd-mod-ucode ca-bundle nftables-json nginx"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
