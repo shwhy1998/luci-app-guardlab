@@ -140,6 +140,33 @@ jobs:
             gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
               --target "$GITHUB_SHA" --title "$TITLE" --prerelease --notes "Automated dev pre-release build."
           else
+            python3 - "$TAG" build/SHA256SUMS.txt /tmp/release-notes.md <<'PY'
+          import pathlib, sys
+
+          tag, sums_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          lines = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          prefix_paren = f"## {tag} ("
+          prefix_exact = f"## {tag}"
+          section = []
+          in_section = False
+          for line in lines:
+              if not in_section:
+                  if line.startswith(prefix_paren) or line.strip() == prefix_exact:
+                      in_section = True
+                      section.append(line)
+              else:
+                  if line.startswith("## "):
+                      break
+                  section.append(line)
+
+          while section and not section[-1].strip():
+              section.pop()
+
+          body = "\n".join(section) if section else f"Release {tag}."
+          sums = pathlib.Path(sums_path).read_text(encoding="utf-8").strip()
+          notes = f"{body}\n\n### SHA256\n\n```text\n{sums}\n```\n"
+          pathlib.Path(out_path).write_text(notes, encoding="utf-8", newline="\n")
+          PY
             gh release create "$TAG" build/*.apk build/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" --title "$TITLE" --latest --notes "Release ${TAG}."
+              --target "$GITHUB_SHA" --title "$TITLE" --latest --notes-file /tmp/release-notes.md
           fi

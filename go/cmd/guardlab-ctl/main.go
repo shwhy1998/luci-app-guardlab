@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	appVersion          = "2.0.1"
+	appVersion          = "2.0.2"
 	firewallLockName    = "guardlab.lock"
 	nginxLockName       = "nginx.lock"
 	maxLuciPayloadBytes = 64 * 1024

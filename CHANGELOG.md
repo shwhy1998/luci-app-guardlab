@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.2 (2026-12-30)
+
+### 修复
+- TLS 监听的 `default_server` 增加 `error_page 400 497 = @gl_drop; location @gl_drop { return 444; }`，明文 HTTP 直接探测 HTTPS 端口时静默断连，不再回吐 Nginx 400 错误页泄露服务器指纹。
+- 关闭强制跳转 HTTPS（`force_https=0`）的 TLS 站点同样将 `497` 导向 `@gl_drop` 静默断连 `444`（开启 `force_https=1` 时保持原有 `@gl_https` 307 跳转）。
+- 优化 GitHub Release 发布工作流，自动提取对应版本 `CHANGELOG.md` 变更日志并附带 `SHA256SUMS.txt`。
+
 ## v2.0.1 (2026-12-30)
 
 ### 修复
