@@ -200,8 +200,8 @@ func TestRenderAtomicUpdateOptions(t *testing.T) {
 	if strings.Contains(out, "flush set inet guardlab_probe feed_v4") || strings.Contains(out, "198.51.100.0/24") {
 		t.Errorf("SkipFlushSets[feed_v4] must omit flush set and add element:\n%s", out)
 	}
-	if strings.Contains(out, "flush set inet guardlab_probe geo_v4") || strings.Contains(out, "203.0.113.0/24") {
-		t.Errorf("SkipFlushSets[geo_v4] must omit flush set and add element:\n%s", out)
+	if !strings.Contains(out, "flush set inet guardlab_probe geo_v4") || !strings.Contains(out, "203.0.113.0/24") {
+		t.Errorf("active GeoIP allow must be repopulated despite SkipFlushSets:\n%s", out)
 	}
 	if !strings.Contains(out, "flush set inet guardlab_probe allow_v4") || !strings.Contains(out, "192.0.2.1/32") {
 		t.Errorf("non-skipped allow_v4 must still be flushed and populated:\n%s", out)
@@ -313,6 +313,120 @@ func TestRenderAtomicUpdatePolicyOrderAndNginxBan(t *testing.T) {
 	}
 	if !strings.Contains(inboundRules, `log prefix "guardlab:nginx "`) {
 		t.Errorf("wan_inbound missing nginx log prefix")
+	}
+}
+
+func TestGeoAllowRefreshAndPortPriority(t *testing.T) {
+	cfg := config.Default()
+	cfg.GeoIPMode = "allow"
+	v4, v6 := testutil.SyntheticPrefixes(2, 2)
+	in := RenderInput{
+		Config: cfg, WanIfaces: []string{"wan"},
+		GeoV4: v4[:1], GeoV6: v6[:1], GeoV4Active: true, GeoV6Active: true,
+		GeoRules: []GeoRuleRender{
+			{ID: "Web_1", Mode: "allow", TCPPorts: []string{"443"}, V4: v4[1:], V6: v6[1:], V4Active: true, V6Active: true},
+			{ID: "dns", Mode: "block", UDPPorts: []string{"53"}, V4: v4, V4Active: true},
+		},
+	}
+	opts := UpdateOptions{ExistingTable: true, SkipFlushSets: map[string]bool{
+		"geo_v4": true, "geo_v6": true, "gr_Web_1_v4": true, "gr_Web_1_v6": true, "gr_dns_v4": true,
+	}}
+	out, err := RenderAtomicUpdate(in, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, prefix := range map[string]netip.Prefix{
+		"geo_v4": v4[0], "geo_v6": v6[0], "gr_Web_1_v4": v4[1], "gr_Web_1_v6": v6[1],
+	} {
+		flush := strings.Index(out, "flush set inet guardlab "+name+"\n")
+		fill := strings.Index(out, "add element inet guardlab "+name+" {\n\t"+prefix.String()+"\n")
+		match := strings.Index(out, "!= @"+name)
+		if flush < 0 || fill <= flush || match <= fill {
+			t.Errorf("expected flush, fill and inverted match in order for %s", name)
+		}
+	}
+	if strings.Contains(out, "flush set inet guardlab gr_dns_v4") || strings.Contains(out, "add element inet guardlab gr_dns_v4") {
+		t.Error("unchanged block set should still be skipped")
+	}
+	policy := extractChainRules(t, out, "guardlab", "geo_policy")
+	for _, want := range []string{"tcp dport { 443 } ip saddr != @gr_Web_1_v4", "tcp dport { 443 } return",
+		"udp dport { 53 } ip saddr @gr_dns_v4", "udp dport { 53 } return", "ip saddr != @geo_v4"} {
+		var found bool
+		_, policy, found = strings.Cut(policy, want)
+		if !found {
+			t.Fatalf("missing or out-of-order policy %q", want)
+		}
+	}
+
+	in.GeoV4 = nil
+	in.GeoRules[0].V4 = nil
+	in.GeoRules[0].V6Active = false
+	out, err = RenderAtomicUpdate(in, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "!= @gr_Web_1_") || strings.Contains(out, "!= @geo_v4") ||
+		!strings.Contains(out, "tcp dport { 443 } return") || !strings.Contains(out, "!= @geo_v6") {
+		t.Error("empty or incomplete allow must stay inactive without losing port priority or the complete family")
+	}
+}
+
+func TestGeoAllowRefreshCountsTowardBudget(t *testing.T) {
+	cfg := config.Default()
+	cfg.GeoIPMode = "allow"
+	v4, _ := testutil.SyntheticPrefixes(17000, 0)
+	in := RenderInput{
+		Config: cfg, WanIfaces: []string{"wan"}, GeoV4: v4, GeoV4Active: true,
+		GeoRules: []GeoRuleRender{{ID: "web", Mode: "allow", TCPPorts: []string{"443"}, V4: v4, V4Active: true}},
+	}
+	opts := UpdateOptions{ExistingTable: true, SkipFlushSets: map[string]bool{"geo_v4": true, "gr_web_v4": true}}
+	// Only the combined cost of both forced refreshes exceeds 64 MiB.
+	err := ApplyAtomic(in, opts, func(bool, string) error {
+		t.Fatal("budget failure must occur before nft check")
+		return nil
+	}, func() (uint64, error) { return 64 * 1024, nil })
+	if !errors.Is(err, ErrInsufficientMemory) {
+		t.Fatalf("expected memory budget rejection, got %v", err)
+	}
+}
+
+func TestRetireOnlyKnownRemovedGeoSets(t *testing.T) {
+	in := RenderInput{
+		Config: config.Default(), WanIfaces: []string{"wan"},
+		GeoRules: []GeoRuleRender{{ID: "keep", Mode: "allow", TCPPorts: []string{"443"}}},
+	}
+	opts := UpdateOptions{ExistingTable: true, PreviousSetHashes: make(map[string]string)}
+	for _, name := range []string{"gr_old_1_v4", "gr_old_1_v6", "gr_keep_v4", "gr_keep_v6", "geo_v4",
+		"dynamic_v4", "nginx_ban_v6", "scan_meter_v4", "other_v4", "gr__v4", "gr_bad_v5",
+		"gr_bad-v4_v6", "gr_" + strings.Repeat("x", 33) + "_v4", "gr_bad_v4\ndelete table inet guardlab\n#_v6"} {
+		opts.PreviousSetHashes[name] = SetHash(nil)
+	}
+	out, err := RenderAtomicUpdate(in, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, afterFlush, ok := strings.Cut(out, "flush chain inet guardlab geo_policy\n")
+	want := "destroy set inet guardlab gr_old_1_v4\ndestroy set inet guardlab gr_old_1_v6\n"
+	if !ok || !strings.Contains(afterFlush, want) || strings.Count(out, "destroy ") != 2 || strings.Contains(out, "delete ") {
+		t.Fatalf("expected only the retired pair destroyed after chain flush:\n%s", out)
+	}
+	in.GeoRules = nil
+	out, err = RenderAtomicUpdate(in, opts)
+	if err != nil || strings.Count(out, "destroy set ") != 4 || strings.Contains(out, "jump geo_policy") {
+		t.Fatalf("removing the final rule should retire both pairs, err=%v", err)
+	}
+	opts.ExistingTable = false
+	out, err = RenderAtomicUpdate(in, opts)
+	if err != nil || strings.Contains(out, "destroy ") {
+		t.Fatalf("fresh table must ignore stale prior state, err=%v", err)
+	}
+}
+
+func TestRejectInvalidOrDuplicateGeoRuleIDs(t *testing.T) {
+	for _, rules := range [][]GeoRuleRender{{{ID: "bad; drop"}}, {{ID: "dup"}, {ID: "dup"}}} {
+		if _, err := Render(RenderInput{Config: config.Default(), WanIfaces: []string{"wan"}, GeoRules: rules}); err == nil {
+			t.Errorf("accepted invalid GeoIP rule IDs: %v", rules)
+		}
 	}
 }
 

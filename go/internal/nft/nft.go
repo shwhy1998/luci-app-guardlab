@@ -20,6 +20,7 @@ import (
 const defaultTableName = "guardlab"
 
 var safeTableNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,31}$`)
+var geoRuleSetNameRe = regexp.MustCompile(`^gr_[A-Za-z0-9_]{1,32}_v[46]$`)
 
 // ErrInsufficientMemory is returned when available system memory is below the
 // estimated incremental budget required for an atomic nftables replacement.
@@ -45,11 +46,29 @@ type RenderInput struct {
 	GeoV6              []netip.Prefix
 	GeoV4Active        bool
 	GeoV6Active        bool
+	GeoRules           []GeoRuleRender
 	DynamicV4          []DynamicEntry
 	DynamicV6          []DynamicEntry
 	NginxBanV4         []DynamicEntry
 	NginxBanV6         []DynamicEntry
 	AutoExemptTCPPorts []string
+}
+
+// GeoRuleRender holds a resolved per-port GeoIP rule for nftables rendering.
+type GeoRuleRender struct {
+	ID       string
+	Mode     string // "allow" | "block"
+	TCPPorts []string
+	UDPPorts []string
+	V4       []netip.Prefix
+	V6       []netip.Prefix
+	V4Active bool
+	V6Active bool
+}
+
+// GeoRuleSetNames returns the deterministic nftables set names for a per-port GeoIP rule.
+func GeoRuleSetNames(id string) (v4Set, v6Set string) {
+	return "gr_" + id + "_v4", "gr_" + id + "_v6"
 }
 
 type DynamicEntry struct {
@@ -69,29 +88,46 @@ type UpdateOptions struct {
 	TableName string
 	// Hookless omits `type filter hook ...` from base chains for safe kernel syntax probing.
 	Hookless bool
-	// SkipFlushSets skips `flush set` and `add element` for static sets whose hash is unchanged.
+	// SkipFlushSets skips unchanged static sets except active GeoIP allow sets.
 	SkipFlushSets map[string]bool
+	// PreviousSetHashes identifies sets owned by the last successful apply.
+	PreviousSetHashes map[string]string
 	// ExistingTable prevents re-seeding dynamic sets when the in-kernel table already exists.
 	ExistingTable bool
 }
 
 type staticSetSpec struct {
-	name   string
-	typ    string
-	PREFIX []netip.Prefix
+	name         string
+	typ          string
+	PREFIX       []netip.Prefix
+	forceRefresh bool
+}
+
+func (s staticSetSpec) needsRefresh(opts UpdateOptions) bool {
+	// A cached hash cannot prove the kernel set still exists and is populated.
+	// Every inverted GeoIP match must get its data in the same transaction.
+	return s.forceRefresh || !opts.SkipFlushSets[s.name]
 }
 
 func staticSetsForInput(in RenderInput) []staticSetSpec {
-	return []staticSetSpec{
+	specs := []staticSetSpec{
 		{name: "allow_v4", typ: "ipv4_addr", PREFIX: in.AllowV4},
 		{name: "allow_v6", typ: "ipv6_addr", PREFIX: in.AllowV6},
 		{name: "block_v4", typ: "ipv4_addr", PREFIX: in.BlockV4},
 		{name: "block_v6", typ: "ipv6_addr", PREFIX: in.BlockV6},
 		{name: "feed_v4", typ: "ipv4_addr", PREFIX: in.FeedV4},
 		{name: "feed_v6", typ: "ipv6_addr", PREFIX: in.FeedV6},
-		{name: "geo_v4", typ: "ipv4_addr", PREFIX: in.GeoV4},
-		{name: "geo_v6", typ: "ipv6_addr", PREFIX: in.GeoV6},
+		{name: "geo_v4", typ: "ipv4_addr", PREFIX: in.GeoV4, forceRefresh: in.Config.GeoIPMode == "allow" && in.GeoV4Active},
+		{name: "geo_v6", typ: "ipv6_addr", PREFIX: in.GeoV6, forceRefresh: in.Config.GeoIPMode == "allow" && in.GeoV6Active},
 	}
+	for _, r := range in.GeoRules {
+		v4Name, v6Name := GeoRuleSetNames(r.ID)
+		specs = append(specs,
+			staticSetSpec{name: v4Name, typ: "ipv4_addr", PREFIX: r.V4, forceRefresh: r.Mode == "allow" && r.V4Active},
+			staticSetSpec{name: v6Name, typ: "ipv6_addr", PREFIX: r.V6, forceRefresh: r.Mode == "allow" && r.V6Active},
+		)
+	}
+	return specs
 }
 
 // SetHash computes a deterministic SHA256 hex digest over sorted prefix strings.
@@ -193,8 +229,9 @@ func RenderAtomicUpdate(in RenderInput, opts UpdateOptions) (string, error) {
 	writeAtomicDeclarations(&b, in, opts.Hookless)
 	b.WriteString("}\n\n")
 
-	for _, spec := range staticSetsForInput(in) {
-		if opts.SkipFlushSets[spec.name] {
+	sets := staticSetsForInput(in)
+	for _, spec := range sets {
+		if !spec.needsRefresh(opts) {
 			continue
 		}
 		fmt.Fprintf(&b, "flush set inet %s %s\n", tableName, spec.name)
@@ -223,7 +260,29 @@ func RenderAtomicUpdate(in RenderInput, opts UpdateOptions) (string, error) {
 
 	b.WriteString("\n")
 	writeAtomicChainUpdates(&b, tableName, in)
+	if opts.ExistingTable && len(opts.PreviousSetHashes) > 0 {
+		writeRetiredGeoSets(&b, tableName, sets, opts.PreviousSetHashes)
+	}
 	return b.String(), nil
+}
+
+// All old chain references have been released. Only retire known per-port
+// sets, using destroy so a set already absent from the kernel is harmless.
+func writeRetiredGeoSets(b *strings.Builder, tableName string, sets []staticSetSpec, previous map[string]string) {
+	current := make(map[string]bool, len(sets))
+	for _, spec := range sets {
+		current[spec.name] = true
+	}
+	var retired []string
+	for name := range previous {
+		if !current[name] && geoRuleSetNameRe.MatchString(name) {
+			retired = append(retired, name)
+		}
+	}
+	sort.Strings(retired)
+	for _, name := range retired {
+		fmt.Fprintf(b, "destroy set inet %s %s\n", tableName, name)
+	}
 }
 
 // ApplyAtomic checks memory budget, renders the atomic replacement script, validates
@@ -241,7 +300,7 @@ func ApplyAtomic(in RenderInput, opts UpdateOptions, execNFT func(check bool, sc
 
 	prefixCount := 0
 	for _, spec := range staticSetsForInput(in) {
-		if opts.SkipFlushSets[spec.name] {
+		if !spec.needsRefresh(opts) {
 			continue
 		}
 		prefixCount += len(spec.PREFIX)
@@ -281,6 +340,14 @@ func validateRenderInput(in RenderInput) error {
 		if !isSafeIfaceName(ifc) {
 			return fmt.Errorf("invalid WAN interface name: %q", ifc)
 		}
+	}
+	seen := make(map[string]bool, len(in.GeoRules))
+	for _, rule := range in.GeoRules {
+		name, _ := GeoRuleSetNames(rule.ID)
+		if !geoRuleSetNameRe.MatchString(name) || seen[rule.ID] {
+			return fmt.Errorf("invalid or duplicate GeoIP rule ID: %q", rule.ID)
+		}
+		seen[rule.ID] = true
 	}
 	for _, list := range [][]DynamicEntry{in.DynamicV4, in.DynamicV6, in.NginxBanV4, in.NginxBanV6} {
 		for _, e := range list {
@@ -347,6 +414,7 @@ func writeAtomicDeclarations(b *strings.Builder, in RenderInput, hookless bool) 
 	writeChainDecl(b, "input", hookless, "type filter hook input priority filter - 5; policy accept;")
 	writeChainDecl(b, "forward", hookless, "type filter hook forward priority filter - 5; policy accept;")
 	writeChainDecl(b, "wan_inbound", hookless, "")
+	writeChainDecl(b, "geo_policy", hookless, "")
 	writeChainDecl(b, "drop_scan_v4", hookless, "")
 	writeChainDecl(b, "drop_scan_v6", hookless, "")
 }
@@ -366,6 +434,7 @@ func writeAtomicChainUpdates(b *strings.Builder, tableName string, in RenderInpu
 		"input",
 		"forward",
 		"wan_inbound",
+		"geo_policy",
 		"drop_scan_v4",
 		"drop_scan_v6",
 	}
@@ -445,21 +514,46 @@ func writeAtomicChainUpdates(b *strings.Builder, tableName string, in RenderInpu
 		}
 		writeAddRule(b, tableName, "drop_scan_v6", "counter name cnt_scan_v6 drop")
 	}
+
+	if len(in.GeoRules) > 0 {
+		writeGeoPolicyChain(b, tableName, in)
+	}
 }
 
-func writeCommonPolicyRules(b *strings.Builder, tableName, chainName string, in RenderInput, tcpExempt, udpExempt []string) {
-	if len(in.BlockV4) > 0 {
-		writeDropRule(b, tableName, chainName, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
+func writeGeoPolicyChain(b *strings.Builder, tableName string, in RenderInput) {
+	emitProtoRule := func(proto string, ports []string, r GeoRuleRender, v4Set, v6Set string) {
+		if len(ports) == 0 {
+			return
+		}
+		portExpr := fmt.Sprintf("%s dport { %s }", proto, strings.Join(ports, ", "))
+		switch r.Mode {
+		case "allow":
+			if r.V4Active && len(r.V4) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip saddr != @"+v4Set, "cnt_geo_v4", "geo", in.Config)
+			}
+			if r.V6Active && len(r.V6) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip6 saddr != @"+v6Set, "cnt_geo_v6", "geo", in.Config)
+			}
+		case "block":
+			if r.V4Active && len(r.V4) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip saddr @"+v4Set, "cnt_geo_v4", "geo", in.Config)
+			}
+			if r.V6Active && len(r.V6) > 0 {
+				writeDropRule(b, tableName, "geo_policy", portExpr+" ip6 saddr @"+v6Set, "cnt_geo_v6", "geo", in.Config)
+			}
+		}
+		writeAddRule(b, tableName, "geo_policy", portExpr+" return")
 	}
-	if len(in.BlockV6) > 0 {
-		writeDropRule(b, tableName, chainName, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
+
+	for _, r := range in.GeoRules {
+		v4Set, v6Set := GeoRuleSetNames(r.ID)
+		emitProtoRule("tcp", r.TCPPorts, r, v4Set, v6Set)
+		emitProtoRule("udp", r.UDPPorts, r, v4Set, v6Set)
 	}
-	if len(in.FeedV4) > 0 {
-		writeDropRule(b, tableName, chainName, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
-	}
-	if len(in.FeedV6) > 0 {
-		writeDropRule(b, tableName, chainName, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
-	}
+	writeGlobalGeoRules(b, tableName, "geo_policy", in)
+}
+
+func writeGlobalGeoRules(b *strings.Builder, tableName, chainName string, in RenderInput) {
 	switch in.Config.GeoIPMode {
 	case "allow":
 		if in.GeoV4Active && len(in.GeoV4) > 0 {
@@ -475,6 +569,26 @@ func writeCommonPolicyRules(b *strings.Builder, tableName, chainName string, in 
 		if in.GeoV6Active && len(in.GeoV6) > 0 {
 			writeDropRule(b, tableName, chainName, "ip6 saddr @geo_v6", "cnt_geo_v6", "geo", in.Config)
 		}
+	}
+}
+
+func writeCommonPolicyRules(b *strings.Builder, tableName, chainName string, in RenderInput, tcpExempt, udpExempt []string) {
+	if len(in.BlockV4) > 0 {
+		writeDropRule(b, tableName, chainName, "ip saddr @block_v4", "cnt_block_v4", "block", in.Config)
+	}
+	if len(in.BlockV6) > 0 {
+		writeDropRule(b, tableName, chainName, "ip6 saddr @block_v6", "cnt_block_v6", "block", in.Config)
+	}
+	if len(in.FeedV4) > 0 {
+		writeDropRule(b, tableName, chainName, "ip saddr @feed_v4", "cnt_feed_v4", "feed", in.Config)
+	}
+	if len(in.FeedV6) > 0 {
+		writeDropRule(b, tableName, chainName, "ip6 saddr @feed_v6", "cnt_feed_v6", "feed", in.Config)
+	}
+	if len(in.GeoRules) > 0 {
+		writeAddRule(b, tableName, chainName, "jump geo_policy")
+	} else {
+		writeGlobalGeoRules(b, tableName, chainName, in)
 	}
 	writeDropRule(b, tableName, chainName, "ip saddr @nginx_ban_v4", "cnt_nginx_v4", "nginx", in.Config)
 	writeDropRule(b, tableName, chainName, "ip6 saddr @nginx_ban_v6", "cnt_nginx_v6", "nginx", in.Config)

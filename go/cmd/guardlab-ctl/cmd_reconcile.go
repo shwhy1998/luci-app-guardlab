@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -171,6 +172,7 @@ func buildReconcileDeps(allowWatchPendingStart bool) apply.ReconcileDeps {
 		},
 		CertFingerprint: computeCertFingerprint,
 		DataVersion:     computeDataVersion,
+		LockReconcile:   tryLockFunc(runDir, "reconcile.lock"),
 		LockNginx:       tryLockFunc(runDir, nginxLockName),
 		LockFirewall:    tryLockFunc(runDir, firewallLockName),
 		ApplyNginx:      applyNginxDomain,
@@ -402,19 +404,58 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 
 	var geoV4, geoV6 []netip.Prefix
 	geoV4Active, geoV6Active := false, false
-	var geoWarnings []string
+	missingCountrySet := make(map[string]bool)
+	addMissing := func(list []string) {
+		for _, cc := range list {
+			if cc != "" {
+				missingCountrySet[cc] = true
+			}
+		}
+	}
 	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
 		geo := feeds.LoadGeoIPDetailed(cacheDir, cfg.GeoIPCountries, cfg.GeoIPMode)
 		geoV4 = geo.V4
 		geoV6 = geo.V6
 		geoV4Active = len(geo.V4) > 0 && (cfg.GeoIPMode != "allow" || geo.V4Complete)
 		geoV6Active = len(geo.V6) > 0 && (cfg.GeoIPMode != "allow" || geo.V6Complete)
-		if len(geo.MissingV4Countries) > 0 {
-			geoWarnings = append(geoWarnings, fmt.Sprintf("GeoIP IPv4 missing: %s", strings.Join(geo.MissingV4Countries, ",")))
+		addMissing(geo.MissingV4Countries)
+		addMissing(geo.MissingV6Countries)
+	}
+
+	var geoRules []nft.GeoRuleRender
+	for _, r := range cfg.GeoRules {
+		if !r.Enabled || len(r.Ports) == 0 || len(r.Countries) == 0 || (r.Mode != "allow" && r.Mode != "block") {
+			continue
 		}
-		if len(geo.MissingV6Countries) > 0 {
-			geoWarnings = append(geoWarnings, fmt.Sprintf("GeoIP IPv6 missing: %s", strings.Join(geo.MissingV6Countries, ",")))
+		tcpPorts, udpPorts := config.ParseExemptPorts(r.Ports)
+		if len(tcpPorts) == 0 && len(udpPorts) == 0 {
+			continue
 		}
+		g := feeds.LoadGeoIPDetailed(cacheDir, r.Countries, r.Mode)
+		v4Act := len(g.V4) > 0 && (r.Mode != "allow" || g.V4Complete)
+		v6Act := len(g.V6) > 0 && (r.Mode != "allow" || g.V6Complete)
+		addMissing(g.MissingV4Countries)
+		addMissing(g.MissingV6Countries)
+		geoRules = append(geoRules, nft.GeoRuleRender{
+			ID:       r.ID,
+			Mode:     r.Mode,
+			TCPPorts: tcpPorts,
+			UDPPorts: udpPorts,
+			V4:       g.V4,
+			V6:       g.V6,
+			V4Active: v4Act,
+			V6Active: v6Act,
+		})
+	}
+
+	var geoWarnings []string
+	if len(missingCountrySet) > 0 {
+		missingList := make([]string, 0, len(missingCountrySet))
+		for cc := range missingCountrySet {
+			missingList = append(missingList, cc)
+		}
+		slices.Sort(missingList)
+		geoWarnings = append(geoWarnings, fmt.Sprintf("缺少地区数据：%s，请到“概览”点击同步情报（同步前对应仅允许规则暂缓生效）。", strings.Join(missingList, ", ")))
 	}
 
 	existingTable := hasGuardlabTable()
@@ -427,6 +468,11 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 		"feed_v6":  nft.SetHash(feedV6),
 		"geo_v4":   nft.SetHash(geoV4),
 		"geo_v6":   nft.SetHash(geoV6),
+	}
+	for _, r := range geoRules {
+		v4Set, v6Set := nft.GeoRuleSetNames(r.ID)
+		curHashes[v4Set] = nft.SetHash(r.V4)
+		curHashes[v6Set] = nft.SetHash(r.V6)
 	}
 	skipFlush := make(map[string]bool)
 	if existingTable && prevSetHashes != nil {
@@ -450,11 +496,13 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 		GeoV6:              geoV6,
 		GeoV4Active:        geoV4Active,
 		GeoV6Active:        geoV6Active,
+		GeoRules:           geoRules,
 		AutoExemptTCPPorts: autoExemptPorts,
 	}
 	if err := nft.ApplyAtomic(in, nft.UpdateOptions{
-		SkipFlushSets: skipFlush,
-		ExistingTable: existingTable,
+		SkipFlushSets:     skipFlush,
+		PreviousSetHashes: prevSetHashes,
+		ExistingTable:     existingTable,
 	}, runNFT, nil); err != nil {
 		return apply.FirewallApplyOutcome{}, err
 	}
@@ -486,44 +534,14 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 	}, nil
 }
 
+// Match only generated jobs, including the former minute-zero schedule.
+// Keep this expression aligned with the pre-deinstall hook in scripts/mkapk.go.
+var managedCronLine = regexp.MustCompile(`^(0|15) ([0-9]|1[0-9]|2[0-3]) [*] [*] [*] /usr/bin/guardlab-ctl sync >/dev/null 2>&1 ` + cronMarker + `\r?\n?$`)
+
 func syncCronDomain(enabled bool, hour int) error {
-	p := cronFilePath()
-	origBytes, err := os.ReadFile(p)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read cron file %s: %w", p, err)
-	}
-	orig := string(origBytes)
-	normalized := strings.ReplaceAll(orig, "\r\n", "\n")
-
-	var lines []string
-	for _, line := range strings.Split(normalized, "\n") {
-		if strings.Contains(line, cronMarker) {
-			continue
-		}
-		lines = append(lines, line)
-	}
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-
-	if enabled {
-		if hour < 0 {
-			hour = 0
-		} else if hour > 23 {
-			hour = 23
-		}
-		lines = append(lines, fmt.Sprintf("15 %d * * * /usr/bin/guardlab-ctl sync >/dev/null 2>&1 %s", hour, cronMarker))
-	}
-
-	next := ""
-	if len(lines) > 0 {
-		next = strings.Join(lines, "\n") + "\n"
-	}
-	if next == orig {
-		return nil
-	}
-	if err := feeds.WriteAtomic(p, []byte(next)); err != nil {
-		return fmt.Errorf("write cron file %s: %w", p, err)
+	changed, err := updateCronFile(cronFilePath(), enabled, hour)
+	if err != nil || !changed {
+		return err
 	}
 	if out, err := exec.Command("/etc/init.d/cron", "reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("reload cron failed: %s", msgOrErr(string(out), err))
@@ -531,20 +549,84 @@ func syncCronDomain(enabled bool, hour int) error {
 	return nil
 }
 
-func cmdSync() {
-	// Lock-free download phase: never hold guardlab.lock during network I/O.
-	cfg, err := config.LoadFile(uciPath)
-	if err != nil {
-		printErrCode("CONFIG_READ_FAILED", "read GuardLab config failed: "+err.Error())
-		os.Exit(1)
+func updateCronFile(path string, enabled bool, hour int) (bool, error) {
+	mode := os.FileMode(0o600)
+	var orig string
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if !enabled {
+			return false, nil
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return false, err
+		}
+	case err != nil:
+		return false, err
+	case !info.Mode().IsRegular():
+		return false, fmt.Errorf("cron file %s is not a regular file", path)
+	default:
+		mode = info.Mode().Perm()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false, err
+		}
+		orig = string(data)
 	}
+
+	var next strings.Builder
+	for line := range strings.SplitAfterSeq(orig, "\n") {
+		if !managedCronLine.MatchString(line) {
+			next.WriteString(line)
+		}
+	}
+	if enabled {
+		if next.Len() > 0 && !strings.HasSuffix(next.String(), "\n") {
+			next.WriteByte('\n')
+		}
+		fmt.Fprintf(&next, "15 %d * * * /usr/bin/guardlab-ctl sync >/dev/null 2>&1 %s\n", min(max(hour, 0), 23), cronMarker)
+	}
+	if next.String() == orig {
+		return false, nil
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".guardlab-cron.*")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.WriteString(next.String()); err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return false, err
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func syncAndPublish(cfg config.Config, version string) (feeds.SyncReport, error) {
+	stage, err := feeds.NewSyncStage(dataDir)
+	if err != nil {
+		return feeds.SyncReport{}, err
+	}
+	defer stage.Close()
 
 	cacheDir := filepath.Join(dataDir, "feeds")
 	prevRep := feeds.LoadPreviousSyncReport(cacheDir)
-	prevMMDBSuccess := ""
+	var prevMMDB feeds.SourceResult
 	for _, s := range prevRep.Sources {
 		if s.ID == "mmdb" {
-			prevMMDBSuccess = s.LastSuccessAt
+			prevMMDB = s
 			break
 		}
 	}
@@ -552,26 +634,36 @@ func cmdSync() {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	rep := feeds.SyncAll(ctx, cacheDir, cfg.Feeds, cfg.CustomFeeds, cfg.GeoIPMode, cfg.GeoIPCountries, proxyAddr)
+	allGeoCountries := cfg.AllGeoCountries()
+	syncGeoMode := cfg.GeoIPMode
+	if syncGeoMode == "off" && len(allGeoCountries) > 0 {
+		syncGeoMode = "rules"
+	}
+	rep := stage.SyncAll(ctx, cacheDir, cfg.Feeds, cfg.CustomFeeds, syncGeoMode, allGeoCountries, proxyAddr)
 	mmdbPath := filepath.Join(dataDir, "Country.mmdb")
-	dbErr := feeds.SyncGeoIPDB(ctx, mmdbPath, proxyAddr)
+	updated, dbErr := stage.SyncGeoIPDB(ctx, mmdbPath, proxyAddr)
 
-	_, openErr := geoip.Open(mmdbPath)
 	db := feeds.SourceResult{
 		ID:            "mmdb",
 		Kind:          "mmdb",
-		DisplayName:   "GeoLite2 Country MMDB",
-		OK:            dbErr == nil && openErr == nil,
+		DisplayName:   "Loyalsoldier GeoIP MMDB",
+		OK:            dbErr == nil,
 		LastAttemptAt: rep.Time,
 	}
 	if db.OK {
 		db.Status = "ok"
-		db.LastSuccessAt = rep.Time
+		if updated {
+			db.LastSuccessAt = rep.Time
+		} else {
+			db.LastAttemptAt = prevMMDB.LastAttemptAt
+			db.LastSuccessAt = prevMMDB.LastSuccessAt
+		}
 	} else {
+		_, openErr := geoip.Open(mmdbPath)
 		db.Cached = openErr == nil
 		if db.Cached {
 			db.Status = "cached"
-			db.LastSuccessAt = prevMMDBSuccess
+			db.LastSuccessAt = prevMMDB.LastSuccessAt
 		} else {
 			db.Status = "unavailable"
 		}
@@ -580,6 +672,20 @@ func cmdSync() {
 	}
 	rep.Sources = append(rep.Sources, db)
 
+	// Reconcile reads the config and cache together. Publish only the
+	// matching generation, and release this lock before calling Reconcile.
+	unlock, err := buildReconcileDeps(false).LockReconcile()
+	if err != nil {
+		return feeds.SyncReport{}, err
+	}
+	defer unlock()
+	_, current, err := readConfigWithVersion(uciPath)
+	if err != nil || current != version {
+		return feeds.SyncReport{}, errors.New("configuration changed or unreadable during sync, downloads discarded")
+	}
+	if err := stage.Publish(); err != nil {
+		return feeds.SyncReport{}, err
+	}
 	if err := feeds.SaveSyncReport(cacheDir, rep); err != nil {
 		rep.OK = false
 		rep.Sources = append(rep.Sources, feeds.SourceResult{
@@ -587,6 +693,24 @@ func cmdSync() {
 			Status: "unavailable",
 			Error:  "cannot save sync report",
 		})
+	}
+	return rep, nil
+}
+
+func cmdSync() {
+	// Manual and cron runs serialize before reading config. Network I/O
+	// holds only sync.lock and cannot block firewall or nginx changes.
+	unlockSync := acquireNamedLock(runDir, "sync.lock")
+	defer unlockSync()
+	cfg, version, err := readConfigWithVersion(uciPath)
+	if err != nil {
+		printErrCode("CONFIG_READ_FAILED", "read GuardLab config failed")
+		os.Exit(1)
+	}
+	rep, err := syncAndPublish(cfg, version)
+	if err != nil {
+		printErrCode("SYNC_FAILED", err.Error())
+		os.Exit(1)
 	}
 
 	firewallApplied := false
@@ -627,8 +751,13 @@ func cmdSync() {
 }
 
 func cmdStop() {
-	unlock := acquireNamedLock(runDir, firewallLockName)
-	defer unlock()
+	unlockState, err := buildReconcileDeps(false).LockReconcile()
+	if err != nil {
+		printErrCode("LOCK_FAILED", "lock reconcile: "+err.Error())
+		os.Exit(1)
+	}
+	defer unlockState()
+	unlockFirewall := acquireNamedLock(runDir, firewallLockName)
 	if err := runNFT(false, "table inet guardlab\ndelete table inet guardlab\n"); err != nil {
 		printErrCode("FIREWALL_STOP_FAILED", "nft stop failed: "+err.Error())
 		os.Exit(1)
@@ -645,6 +774,8 @@ func cmdStop() {
 		printErrCode("STATE_WRITE_FAILED", "save state failed: "+err.Error())
 		os.Exit(1)
 	}
+	// Watch may itself need the firewall lock to finish a pending ban.
+	unlockFirewall()
 	var resp map[string]any
 	_ = queryWatchIPC(watchSockPath(), map[string]any{"op": "reload"}, &resp)
 	writeJSON(map[string]any{"ok": true, "stopped": true})
@@ -674,26 +805,23 @@ func cmdWatch() {
 		NginxSockPath: nginxSockPath(),
 		WatchSockPath: watchSockPath(),
 		LoadState:     loadWatchState,
+		AcquireBanLock: func() func() {
+			return acquireNamedLock(runDir, firewallLockName)
+		},
 		BanFunc: func(rawIP string, timeoutSec int) error {
 			addr, err := parseCleanIP(rawIP)
 			if err != nil {
 				return err
 			}
-			if timeoutSec < 60 {
-				timeoutSec = 60
-			}
-			if timeoutSec > 604800 {
-				timeoutSec = 604800
-			}
-			unlock := acquireNamedLock(runDir, firewallLockName)
-			defer unlock()
+			// The validated timeout is the remaining lifetime, possibly below 60s.
+			timeoutSec = min(timeoutSec, 604800)
+			now := time.Now().Unix()
 			setName := banSetForFamily("nginx", addr.Is6())
 			elem := fmt.Sprintf("{ %s timeout %ds }", addr.String(), timeoutSec)
 			out, err := exec.Command("nft", "add", "element", "inet", "guardlab", setName, elem).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("nft ban failed: %s", msgOrErr(string(out), err))
 			}
-			now := time.Now().Unix()
 			_ = banmeta.Upsert(manualBansPath(), banmeta.Entry{
 				IP:        addr.String(),
 				Source:    "nginx",

@@ -1099,6 +1099,72 @@ func TestSyncCronDomainMinute15(t *testing.T) {
 	}
 }
 
+func TestUpdateCronFilePreservesUnmanagedLinesAndPermissions(t *testing.T) {
+	const suffix = " * * * /usr/bin/guardlab-ctl sync >/dev/null 2>&1 # guardlab-auto-update"
+	const other = "# guardlab-auto-update\r\n\n30 3 * * * /usr/bin/other-job # guardlab-auto-update\n" +
+		"15 1" + suffix + " manually managed\n" +
+		"15 24" + suffix + "\n" +
+		"30 4" + suffix + "\n" +
+		"  \r\n"
+	const job = "15 4" + suffix + "\n"
+	for _, tc := range []struct {
+		name, initial, want string
+		enabled             bool
+	}{
+		{"replace", "0 0" + suffix + "\r\n" + other + "15 23" + suffix, other + job, true},
+		{"disable", job + other + "15 12" + suffix + "\n", other, false},
+		{"only managed", job, "", false},
+		{"only unrelated", other + "no trailing newline", other + "no trailing newline", false},
+		{"append separator", other + "# comment", other + "# comment\n" + job, true},
+		{"unchanged", other + job, other + job, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "root")
+			if err := os.WriteFile(path, []byte(tc.initial), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed, err := updateCronFile(path, tc.enabled, 4)
+			if err != nil || changed != (tc.initial != tc.want) {
+				t.Fatalf("updated=%v, err=%v", changed, err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+				t.Fatalf("got %q, want %q, err=%v", got, tc.want, err)
+			}
+			after, err := os.Stat(path)
+			if err != nil || before.Mode().Perm() != after.Mode().Perm() {
+				t.Fatalf("cron mode changed: before=%v after=%v err=%v", before, after, err)
+			}
+			if !changed && !os.SameFile(before, after) {
+				t.Error("unchanged crontab was replaced")
+			}
+		})
+	}
+}
+
+func TestUpdateCronFileMissingAndNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "root")
+	if changed, err := updateCronFile(path, false, 4); err != nil || changed {
+		t.Fatalf("missing disabled crontab: changed=%v err=%v", changed, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected file creation: %v", err)
+	}
+	if changed, err := updateCronFile(path, true, 4); err != nil || !changed {
+		t.Fatalf("new crontab: changed=%v err=%v", changed, err)
+	}
+	if changed, err := updateCronFile(dir, true, 4); err == nil || changed {
+		t.Fatal("directory should be rejected")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "root" {
+		t.Fatalf("expected only the crontab, got %v err=%v", entries, err)
+	}
+}
+
 func TestReloadWatchPendingStartGraceful(t *testing.T) {
 	origRunDir := runDir
 	t.Cleanup(func() { runDir = origRunDir })

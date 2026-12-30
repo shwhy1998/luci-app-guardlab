@@ -195,26 +195,44 @@ func SaveState(path string, st RuntimeState) error {
 
 // FirewallTargetHash computes a deterministic SHA256 hex digest over firewall-relevant inputs.
 func FirewallTargetHash(cfg config.Config, wanIfaces []string, appliedAutoPorts []string, dataVersion string) string {
+	type canonicalGeoRule struct {
+		ID        string   `json:"id"`
+		Enabled   bool     `json:"enabled"`
+		Ports     []string `json:"ports"`
+		Mode      string   `json:"mode"`
+		Countries []string `json:"countries"`
+	}
+	geoRules := make([]canonicalGeoRule, 0, len(cfg.GeoRules))
+	for _, r := range cfg.GeoRules {
+		geoRules = append(geoRules, canonicalGeoRule{
+			ID:        r.ID,
+			Enabled:   r.Enabled,
+			Ports:     canonicalUniqueStrings(r.Ports),
+			Mode:      strings.ToLower(strings.TrimSpace(r.Mode)),
+			Countries: canonicalUpperStrings(r.Countries),
+		})
+	}
 	type canonical struct {
-		Enabled           bool     `json:"enabled"`
-		CfgWanIfaces      []string `json:"cfg_wan_ifaces"`
-		WanIfaces         []string `json:"wan_ifaces"`
-		Feeds             []string `json:"feeds"`
-		CustomFeeds       []string `json:"custom_feeds"`
-		GeoIPMode         string   `json:"geoip_mode"`
-		GeoIPCountries    []string `json:"geoip_countries"`
-		ExemptPorts       []string `json:"exempt_ports"`
-		AntiScanEnabled   bool     `json:"antiscan_enabled"`
-		AntiScanThreshold int      `json:"antiscan_threshold"`
-		AntiScanWindow    int      `json:"antiscan_window"`
-		AntiScanBanSec    int      `json:"antiscan_ban_sec"`
-		LogEnabled        bool     `json:"log_enabled"`
-		LogRate           string   `json:"log_rate"`
-		Allowlist         []string `json:"allowlist"`
-		Blocklist         []string `json:"blocklist"`
-		AutoExemptNginx   bool     `json:"auto_exempt_nginx"`
-		AppliedAutoPorts  []string `json:"applied_auto_ports"`
-		DataVersion       string   `json:"data_version"`
+		Enabled           bool               `json:"enabled"`
+		CfgWanIfaces      []string           `json:"cfg_wan_ifaces"`
+		WanIfaces         []string           `json:"wan_ifaces"`
+		Feeds             []string           `json:"feeds"`
+		CustomFeeds       []string           `json:"custom_feeds"`
+		GeoIPMode         string             `json:"geoip_mode"`
+		GeoIPCountries    []string           `json:"geoip_countries"`
+		GeoRules          []canonicalGeoRule `json:"geo_rules,omitempty"`
+		ExemptPorts       []string           `json:"exempt_ports"`
+		AntiScanEnabled   bool               `json:"antiscan_enabled"`
+		AntiScanThreshold int                `json:"antiscan_threshold"`
+		AntiScanWindow    int                `json:"antiscan_window"`
+		AntiScanBanSec    int                `json:"antiscan_ban_sec"`
+		LogEnabled        bool               `json:"log_enabled"`
+		LogRate           string             `json:"log_rate"`
+		Allowlist         []string           `json:"allowlist"`
+		Blocklist         []string           `json:"blocklist"`
+		AutoExemptNginx   bool               `json:"auto_exempt_nginx"`
+		AppliedAutoPorts  []string           `json:"applied_auto_ports"`
+		DataVersion       string             `json:"data_version"`
 	}
 	return hashJSON(canonical{
 		Enabled:           cfg.Enabled,
@@ -224,6 +242,7 @@ func FirewallTargetHash(cfg config.Config, wanIfaces []string, appliedAutoPorts 
 		CustomFeeds:       canonicalUniqueStrings(cfg.CustomFeeds),
 		GeoIPMode:         strings.ToLower(strings.TrimSpace(cfg.GeoIPMode)),
 		GeoIPCountries:    canonicalUpperStrings(cfg.GeoIPCountries),
+		GeoRules:          geoRules,
 		ExemptPorts:       canonicalUniqueStrings(cfg.ExemptPorts),
 		AntiScanEnabled:   cfg.AntiScanEnabled,
 		AntiScanThreshold: cfg.AntiScanThreshold,
@@ -253,6 +272,7 @@ func NginxTargetHash(cfg config.Config, luci config.LuciEntryConfig, certFingerp
 		TLS              bool     `json:"tls"`
 		CertPath         string   `json:"cert_path"`
 		KeyPath          string   `json:"key_path"`
+		ForceHTTPS       bool     `json:"force_https"`
 		HSTS             bool     `json:"hsts"`
 		SNIFallback      bool     `json:"sni_fallback"`
 		Upstream         string   `json:"upstream"`
@@ -290,10 +310,16 @@ func NginxTargetHash(cfg config.Config, luci config.LuciEntryConfig, certFingerp
 		ExtraProbePaths []string        `json:"extra_probe_paths"`
 		Luci            canonicalLuci   `json:"luci"`
 		CertFingerprint string          `json:"cert_fingerprint"`
+		RedirectVersion string          `json:"redirect_version,omitempty"`
 	}
 
+	// Invalidate pre-307 renders only when a site emits the HTTPS redirect.
+	var redirectVersion string
 	sites := make([]canonicalSite, 0, len(cfg.Sites))
 	for _, s := range cfg.Sites {
+		if s.Enabled && s.TLS && s.ForceHTTPS {
+			redirectVersion = "force-https-307-v1"
+		}
 		sites = append(sites, canonicalSite{
 			ID:               s.ID,
 			Name:             s.Name,
@@ -305,6 +331,7 @@ func NginxTargetHash(cfg config.Config, luci config.LuciEntryConfig, certFingerp
 			TLS:              s.TLS,
 			CertPath:         s.CertPath,
 			KeyPath:          s.KeyPath,
+			ForceHTTPS:       s.ForceHTTPS,
 			HSTS:             s.HSTS,
 			SNIFallback:      s.SNIFallback,
 			Upstream:         s.Upstream,
@@ -346,6 +373,7 @@ func NginxTargetHash(cfg config.Config, luci config.LuciEntryConfig, certFingerp
 			LanOnly:       luci.LanOnly,
 		},
 		CertFingerprint: certFingerprint,
+		RedirectVersion: redirectVersion,
 	})
 }
 

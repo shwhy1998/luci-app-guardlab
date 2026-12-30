@@ -25,6 +25,10 @@ function buildScopeNotice(staged) {
 	uci.sections('guardlab', 'site').forEach(function(sec) {
 		siteIDs[sec['.name']] = true;
 	});
+	var geoRuleIDs = {};
+	uci.sections('guardlab', 'geo_rule').forEach(function(sec) {
+		geoRuleIDs[sec['.name']] = true;
+	});
 
 	var areasMap = {};
 	guardlabChanges.forEach(function(entry) {
@@ -32,7 +36,7 @@ function buildScopeNotice(staged) {
 		var op = entry[0];
 		var sid = entry[1];
 		var opt = entry[2];
-		if (sid === 'main') {
+		if (sid === 'main' || geoRuleIDs[sid] || (op === 'add' && opt === 'geo_rule')) {
 			areasMap['入站防护'] = true;
 		} else if (sid === 'linkage') {
 			areasMap['联动封禁'] = true;
@@ -149,8 +153,9 @@ return view.extend({
 	handleSaveApply: function(ev, mode) {
 		var self = this;
 		return this._parseAndSaveMaps().then(function(scope) {
-			ui.addNotification(null, E('p', '正在应用配置：' + scope.text),
-				scope.otherPackages.length ? 'warning' : 'info');
+			if (scope.otherPackages.length) {
+				ui.addNotification(null, E('p', '正在应用配置：' + scope.text), 'warning');
+			}
 			return ui.changes.apply(mode == '0');
 		}).then(function() {
 			return uci.load('guardlab').catch(function() { return null; });
@@ -169,6 +174,14 @@ return view.extend({
 		}, Promise.resolve());
 	},
 
+	addFooter: function() {
+		var footer = this.super('addFooter', arguments);
+		this._globalFooter = footer;
+		if (footer && footer.style)
+			footer.style.display = (this._activeTab === 'sites' || this._activeTab === 'firewall') ? '' : 'none';
+		return footer;
+	},
+
 	render: function(data) {
 		var self = this;
 		var statusWrap = (data && data[1]) ? data[1] : { data: null, err: null };
@@ -176,6 +189,7 @@ return view.extend({
 		var reqGuard = api.createReqGuard();
 
 		var activeTab = 'overview';
+		self._activeTab = activeTab;
 		var busy = false;
 		var loadedTabs = { overview: true };
 		var overviewTick = 0;
@@ -186,11 +200,21 @@ return view.extend({
 		var rootNode = null;
 
 		function syncFooterVisibility(tabName) {
-			window.requestAnimationFrame(function() {
-				var actions = document.querySelector('.cbi-page-actions');
-				if (actions)
-					actions.style.display = (tabName === 'sites' || tabName === 'firewall') ? '' : 'none';
-			});
+			self._activeTab = tabName;
+			var show = (tabName === 'sites' || tabName === 'firewall');
+			function applyVis() {
+				if (self._globalFooter && self._globalFooter.style) {
+					self._globalFooter.style.display = show ? '' : 'none';
+					return;
+				}
+				var list = document.querySelectorAll('.cbi-page-actions');
+				for (var i = 0; i < list.length; i++) {
+					if (!rootNode || !rootNode.contains(list[i]))
+						list[i].style.display = show ? '' : 'none';
+				}
+			}
+			applyVis();
+			window.requestAnimationFrame(applyVis);
 		}
 
 		function navigateToTab(tabName) {
@@ -416,6 +440,8 @@ return view.extend({
 			this._maps.push(sitesPanel.map);
 		if (fwPanel && fwPanel.map)
 			this._maps.push(fwPanel.map);
+		if (fwPanel && fwPanel.geoRuleMap)
+			this._maps.push(fwPanel.geoRuleMap);
 		if (fwPanel && fwPanel.linkMap)
 			this._maps.push(fwPanel.linkMap);
 
@@ -426,6 +452,7 @@ return view.extend({
 
 		var sitesMapPromise = (sitesPanel && sitesPanel.map) ? sitesPanel.map.render() : Promise.resolve(null);
 		var fwMapPromise = (fwPanel && fwPanel.map) ? fwPanel.map.render() : Promise.resolve(null);
+		var fwGeoRuleMapPromise = (fwPanel && fwPanel.geoRuleMap) ? fwPanel.geoRuleMap.render() : Promise.resolve(null);
 		var fwLinkMapPromise = (fwPanel && fwPanel.linkMap) ? fwPanel.linkMap.render() : Promise.resolve(null);
 		var eventsRenderPromise = (eventsPanel && typeof eventsPanel.render === 'function')
 			? eventsPanel.render()
@@ -435,14 +462,16 @@ return view.extend({
 		return Promise.all([
 			sitesMapPromise,
 			fwMapPromise,
+			fwGeoRuleMapPromise,
 			fwLinkMapPromise,
 			eventsRenderPromise,
 			entryRenderPromise
 		]).then(function(rendered) {
 			var renderedSitesMap = rendered[0];
 			var renderedFwMap = rendered[1];
-			var renderedFwLinkMap = rendered[2];
-			var renderedEventsNode = rendered[3] || (eventsPanel ? eventsPanel.node : E('div'));
+			var renderedFwGeoRuleMap = rendered[2];
+			var renderedFwLinkMap = rendered[3];
+			var renderedEventsNode = rendered[4] || (eventsPanel ? eventsPanel.node : E('div'));
 
 			var overviewPane = E('div', {
 				'data-tab': 'overview',
@@ -460,20 +489,16 @@ return view.extend({
 			}, sitesChildren);
 
 			var fwChildren = [];
-			if (fwPanel && fwPanel.feedsStatusNode)
-				fwChildren.push(fwPanel.feedsStatusNode);
-			if (fwPanel && fwPanel.geoipStatusNode)
-				fwChildren.push(fwPanel.geoipStatusNode);
-			if (fwPanel && fwPanel.autoExemptPortsNode)
-				fwChildren.push(fwPanel.autoExemptPortsNode);
 			if (fwPanel && fwPanel.listConflictNode)
 				fwChildren.push(fwPanel.listConflictNode);
+			if (fwPanel && typeof fwPanel.mountGeoRules === 'function')
+				fwPanel.mountGeoRules(renderedFwGeoRuleMap);
+			if (fwPanel && typeof fwPanel.mountLinkage === 'function')
+				fwPanel.mountLinkage(renderedFwLinkMap);
 			if (renderedFwMap)
 				fwChildren.push(stripNestedMapStyle(renderedFwMap));
-			if (fwPanel && fwPanel.linkageBannerNode)
-				fwChildren.push(fwPanel.linkageBannerNode);
-			if (fwPanel && fwPanel.linkMap && renderedFwLinkMap)
-				fwChildren.push(stripNestedMapStyle(renderedFwLinkMap));
+			else if (renderedFwLinkMap)
+				fwChildren.push(fwPanel.linkageBannerNode, stripNestedMapStyle(renderedFwLinkMap));
 			else if (fwPanel && fwPanel.missingLinkNotice)
 				fwChildren.push(fwPanel.missingLinkNotice);
 			var firewallPane = E('div', {
@@ -500,10 +525,22 @@ return view.extend({
 				tabsRoot
 			]);
 
+			var MAIN_TABS = { overview: 1, sites: 1, firewall: 1, events: 1, entry: 1 };
+			var savedMainTab = '';
+			try {
+				var stTab = window.sessionStorage.getItem('guardlab.main_tab');
+				if (stTab && MAIN_TABS[stTab]) savedMainTab = stTab;
+			} catch (e) {}
+			var tabPersistReady = false;
+
 			panes.forEach(function(pane) {
 				pane.addEventListener('cbi-tab-active', function(ev) {
+					if (ev.target !== pane) return;
 					var tab = (ev && ev.detail && ev.detail.tab) || pane.getAttribute('data-tab') || 'overview';
 					activeTab = tab;
+					if (tabPersistReady && MAIN_TABS[tab] && pane.getAttribute('data-tab-active') === 'true') {
+						try { window.sessionStorage.setItem('guardlab.main_tab', tab); } catch (e) {}
+					}
 					overviewTick = 0;
 					eventsTick = 0;
 					entryTick = 0;
@@ -514,7 +551,15 @@ return view.extend({
 
 			// Attach tabsRoot inside rootNode BEFORE calling ui.tabs.initTabGroup
 			ui.tabs.initTabGroup(tabsRoot.childNodes);
-			syncFooterVisibility('overview');
+			if (tabsRoot.previousElementSibling) {
+				tabsRoot.previousElementSibling.style.marginTop = '10px';
+				tabsRoot.previousElementSibling.style.marginBottom = '10px';
+			}
+			tabPersistReady = true;
+			if (savedMainTab && savedMainTab !== activeTab)
+				navigateToTab(savedMainTab);
+			else
+				syncFooterVisibility(activeTab);
 
 			if (self._visHandler)
 				document.removeEventListener('visibilitychange', self._visHandler);

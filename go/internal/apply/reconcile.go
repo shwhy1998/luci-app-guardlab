@@ -55,7 +55,8 @@ type WatchReloadOutcome struct {
 }
 
 // ReconcileDeps injects all external I/O, locking, and module apply callbacks.
-// LockNginx and LockFirewall are strictly sequential and never nested.
+// LockReconcile serializes state writers. Within it, LockNginx and LockFirewall
+// are strictly sequential and never held together.
 type ReconcileDeps struct {
 	ReadConfig         func() (config.Config, string, error)
 	ReadLuciEntry      func() (config.LuciEntryConfig, error)
@@ -65,6 +66,7 @@ type ReconcileDeps struct {
 	DetectWanIPs       func() (ips []string, verified bool)
 	CertFingerprint    func(cfg config.Config) string
 	DataVersion        func(cfg config.Config) string
+	LockReconcile      func() (unlock func(), err error)
 	LockNginx          func() (unlock func(), err error)
 	LockFirewall       func() (unlock func(), err error)
 	ApplyNginx         func(cfg config.Config, luci config.LuciEntryConfig) (NginxApplyOutcome, error)
@@ -94,7 +96,7 @@ type ReconcileReport struct {
 }
 
 // Reconcile coordinates selective reloads across nginx, firewall, watch, and cron
-// while enforcing lock non-nesting, entry pending guards, failure isolation, and
+// while enforcing module lock ordering, entry pending guards, failure isolation, and
 // F13 mid-flight UCI rollback detection.
 func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, error) {
 	module := opts.Module
@@ -111,6 +113,19 @@ func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, erro
 		OK:      true,
 		Boot:    opts.Boot,
 		Results: make([]ModuleResult, 0, 4),
+	}
+
+	// Acquire before boot recovery (which can lock nginx) and reading inputs.
+	// Keep the writer lock across intermediate watch snapshots until final save.
+	if deps.LockReconcile != nil {
+		unlock, err := deps.LockReconcile()
+		if err != nil {
+			report.OK = false
+			return report, fmt.Errorf("lock reconcile: %w", err)
+		}
+		if unlock != nil {
+			defer unlock()
+		}
 	}
 
 	// Step 1: On boot, attempt LuCI entry recovery FIRST without blocking other modules.

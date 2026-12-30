@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -74,6 +76,7 @@ type SiteConfig struct {
 	TLS                 bool
 	CertPath            string
 	KeyPath             string
+	ForceHTTPS          bool
 	HSTS                bool
 	SNIFallback         bool
 	Upstream            string
@@ -111,6 +114,15 @@ type LuciEntryConfig struct {
 	LanOnly       bool
 }
 
+type GeoRuleConfig struct {
+	ID        string
+	Name      string
+	Enabled   bool
+	Ports     []string
+	Mode      string // "allow", "block"
+	Countries []string
+}
+
 type Config struct {
 	Enabled           bool
 	WanIfaces         []string
@@ -118,6 +130,7 @@ type Config struct {
 	CustomFeeds       []string
 	GeoIPMode         string // "off", "allow", "block"
 	GeoIPCountries    []string
+	GeoRules          []GeoRuleConfig
 	ExemptPorts       []string
 	AntiScanEnabled   bool
 	AntiScanThreshold int
@@ -132,6 +145,32 @@ type Config struct {
 	AutoExemptNginx   bool
 	Linkage           LinkageConfig
 	Sites             []SiteConfig
+}
+
+// AllGeoCountries returns the deduplicated uppercase country codes needed by
+// global GeoIP (when enabled) and all enabled per-port GeoIP rules.
+func (c Config) AllGeoCountries() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(list []string) {
+		for _, raw := range list {
+			cc := strings.ToUpper(strings.TrimSpace(raw))
+			if len(cc) != 2 || seen[cc] {
+				continue
+			}
+			seen[cc] = true
+			out = append(out, cc)
+		}
+	}
+	if c.GeoIPMode == "allow" || c.GeoIPMode == "block" {
+		add(c.GeoIPCountries)
+	}
+	for _, r := range c.GeoRules {
+		if r.Enabled && (r.Mode == "allow" || r.Mode == "block") {
+			add(r.Countries)
+		}
+	}
+	return out
 }
 
 func DefaultLinkage() LinkageConfig {
@@ -166,6 +205,7 @@ func DefaultSite(id string) SiteConfig {
 		Enabled:          false,
 		ListenPort:       0,
 		TLS:              true,
+		ForceHTTPS:       true,
 		WebSocket:        true,
 		HSTS:             false,
 		MaxBodySize:      "64m",
@@ -202,6 +242,7 @@ func SiteDefaultsSpec() map[string]any {
 		"access_scope":      d.AccessScope,
 		"listen_port":       d.ListenPort,
 		"tls":               d.TLS,
+		"force_https":       d.ForceHTTPS,
 		"websocket":         d.WebSocket,
 		"hsts":              d.HSTS,
 		"max_body_size":     d.MaxBodySize,
@@ -297,7 +338,7 @@ func finalizeSite(s SiteConfig) SiteConfig {
 	return s
 }
 
-// ParseUCI strictly parses V2 `guardlab.main`, `linkage`, and named `site` sections from an OpenWrt UCI config file.
+// ParseUCI strictly parses V2 guardlab.main, linkage, and named site and geo_rule sections.
 func ParseUCI(r io.Reader) (Config, error) {
 	cfg := Default()
 	sc := bufio.NewScanner(r)
@@ -307,7 +348,10 @@ func ParseUCI(r io.Reader) (Config, error) {
 	seenLinkage := false
 
 	var curSite *SiteConfig
+	var curGeoRule *GeoRuleConfig
+	var curGeoRuleCountries map[string]bool
 	seenSiteIDs := make(map[string]bool)
+	seenGeoRuleIDs := make(map[string]bool)
 	seenCountries := make(map[string]bool)
 	seenFeeds := make(map[string]bool)
 
@@ -316,9 +360,38 @@ func ParseUCI(r io.Reader) (Config, error) {
 	seenBurstMap := make(map[int]bool)
 
 	flushSection := func() error {
+		if section == "main" && cfg.GeoIPMode != "off" && len(cfg.GeoIPCountries) == 0 {
+			return &ConfigError{
+				Code:    ErrMissingRequired,
+				Section: "main",
+				Field:   "geoip_countries",
+				Message: "global GeoIP allow or block mode requires at least one country",
+			}
+		}
 		if section == "site" && curSite != nil {
 			cfg.Sites = append(cfg.Sites, finalizeSite(*curSite))
 			curSite = nil
+		}
+		if section == "geo_rule" && curGeoRule != nil {
+			if curGeoRule.Enabled && len(curGeoRule.Ports) == 0 {
+				return &ConfigError{
+					Code:    ErrMissingRequired,
+					Section: curGeoRule.ID,
+					Field:   "ports",
+					Message: "enabled geo_rule requires at least one port",
+				}
+			}
+			if curGeoRule.Enabled && len(curGeoRule.Countries) == 0 {
+				return &ConfigError{
+					Code:    ErrMissingRequired,
+					Section: curGeoRule.ID,
+					Field:   "countries",
+					Message: "enabled geo_rule requires at least one country",
+				}
+			}
+			cfg.GeoRules = append(cfg.GeoRules, *curGeoRule)
+			curGeoRule = nil
+			curGeoRuleCountries = nil
 		}
 		if section == "linkage" && seenBurstStatuses {
 			if len(burstStatuses) == 0 {
@@ -437,6 +510,45 @@ func ParseUCI(r io.Reader) (Config, error) {
 				sectionLabel = id
 				site := DefaultSite(id)
 				curSite = &site
+			case "geo_rule":
+				if len(parts) < 3 || parts[2] == "" {
+					return cfg, &ConfigError{
+						Code:    ErrMissingRequired,
+						Section: "geo_rule",
+						Message: "anonymous geo_rule section is not supported; specify a named rule ID",
+					}
+				}
+				if len(parts) > 3 {
+					return cfg, &ConfigError{
+						Code:    ErrInvalidValue,
+						Section: parts[2],
+						Field:   "id",
+						Message: "unexpected extra tokens in geo_rule section header",
+					}
+				}
+				id := parts[2]
+				if !siteIDRe.MatchString(id) {
+					return cfg, &ConfigError{
+						Code:    ErrInvalidValue,
+						Section: id,
+						Field:   "id",
+						Message: fmt.Sprintf("invalid geo_rule ID %q: must match ^[A-Za-z0-9_]{1,32}$", id),
+					}
+				}
+				if seenGeoRuleIDs[id] {
+					return cfg, &ConfigError{
+						Code:    ErrInvalidValue,
+						Section: id,
+						Field:   "id",
+						Message: fmt.Sprintf("duplicate geo_rule ID %q", id),
+					}
+				}
+				seenGeoRuleIDs[id] = true
+				section = "geo_rule"
+				sectionLabel = id
+				rule := GeoRuleConfig{ID: id, Enabled: true, Mode: "allow"}
+				curGeoRule = &rule
+				curGeoRuleCountries = make(map[string]bool)
 			default:
 				return cfg, &ConfigError{
 					Code:    ErrUnsupportedLegacyConfig,
@@ -492,6 +604,10 @@ func ParseUCI(r io.Reader) (Config, error) {
 			}
 		case "site":
 			if err := parseSiteOption(curSite, kind, key, val); err != nil {
+				return cfg, err
+			}
+		case "geo_rule":
+			if err := parseGeoRuleOption(curGeoRule, kind, key, val, curGeoRuleCountries); err != nil {
 				return cfg, err
 			}
 		}
@@ -626,15 +742,18 @@ func parseMainOption(cfg *Config, kind, key, val string, seenCountries, seenFeed
 			}
 		case "custom_feeds":
 			cf := strings.TrimSpace(val)
-			if cf == "" || strings.ContainsAny(cf, "\r\n") {
+			if !validCustomFeedURL(cf) {
 				return &ConfigError{
 					Code:    ErrInvalidValue,
 					Section: "main",
 					Field:   key,
-					Message: fmt.Sprintf("invalid custom_feeds entry %q", val),
+					Message: "custom feed must be a valid HTTP or HTTPS URL",
 				}
 			}
-			cfg.CustomFeeds = append(cfg.CustomFeeds, cf)
+			// Feed consumers match lowercase schemes. Preserve the rest byte
+			// for byte, including signed queries and the original escaping.
+			scheme, rest, _ := strings.Cut(cf, ":")
+			cfg.CustomFeeds = append(cfg.CustomFeeds, strings.ToLower(scheme)+":"+rest)
 		case "geoip_countries":
 			cc := strings.TrimSpace(val)
 			if !countryCodeRe.MatchString(cc) {
@@ -672,6 +791,95 @@ func parseMainOption(cfg *Config, kind, key, val string, seenCountries, seenFeed
 				Section: "main",
 				Field:   key,
 				Message: fmt.Sprintf("unknown list %q in main", key),
+			}
+		}
+	}
+	return nil
+}
+
+// Keep parse errors private: net/url errors can contain credentials and tokens.
+func validCustomFeedURL(raw string) bool {
+	if strings.ContainsFunc(raw, unicode.IsSpace) || strings.ContainsFunc(raw, unicode.IsControl) || strings.Contains(raw, "\\") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	// Parse leaves the query untouched, including malformed percent escapes.
+	_, err = url.QueryUnescape(u.RawQuery)
+	return err == nil
+}
+
+func parseGeoRuleOption(r *GeoRuleConfig, kind, key, val string, seenCountries map[string]bool) error {
+	sec := r.ID
+	switch kind {
+	case "option":
+		switch key {
+		case "enabled":
+			b, err := parseStrictBool(sec, key, val)
+			if err != nil {
+				return err
+			}
+			r.Enabled = b
+		case "name":
+			r.Name = strings.TrimSpace(val)
+		case "mode":
+			mode := strings.ToLower(strings.TrimSpace(val))
+			switch mode {
+			case "allow", "block":
+				r.Mode = mode
+			default:
+				return &ConfigError{
+					Code:    ErrInvalidValue,
+					Section: sec,
+					Field:   key,
+					Message: fmt.Sprintf("invalid geo_rule mode %q: expected allow|block", val),
+				}
+			}
+		default:
+			return &ConfigError{
+				Code:    ErrUnknownOption,
+				Section: sec,
+				Field:   key,
+				Message: fmt.Sprintf("unknown option %q in geo_rule %s", key, sec),
+			}
+		}
+	case "list":
+		switch key {
+		case "ports":
+			norm, err := parseStrictExemptPort(sec, key, val)
+			if err != nil {
+				return err
+			}
+			r.Ports = append(r.Ports, norm)
+		case "countries":
+			cc := strings.TrimSpace(val)
+			if !countryCodeRe.MatchString(cc) {
+				return &ConfigError{
+					Code:    ErrInvalidValue,
+					Section: sec,
+					Field:   key,
+					Message: fmt.Sprintf("invalid countries entry %q: expected two ASCII letters", val),
+				}
+			}
+			upper := strings.ToUpper(cc)
+			if !seenCountries[upper] {
+				seenCountries[upper] = true
+				r.Countries = append(r.Countries, upper)
+			}
+		default:
+			return &ConfigError{
+				Code:    ErrUnknownOption,
+				Section: sec,
+				Field:   key,
+				Message: fmt.Sprintf("unknown list %q in geo_rule %s", key, sec),
 			}
 		}
 	}
@@ -848,6 +1056,12 @@ func parseSiteOption(s *SiteConfig, kind, key, val string) error {
 			s.CertPath = strings.TrimSpace(val)
 		case "key_path":
 			s.KeyPath = strings.TrimSpace(val)
+		case "force_https":
+			b, err := parseStrictBool(sec, key, val)
+			if err != nil {
+				return err
+			}
+			s.ForceHTTPS = b
 		case "hsts":
 			b, err := parseStrictBool(sec, key, val)
 			if err != nil {

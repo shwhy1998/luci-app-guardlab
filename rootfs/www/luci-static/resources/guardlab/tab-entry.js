@@ -88,17 +88,6 @@ function certSig(list) {
 	}).join('\n');
 }
 
-function certMetaText(cert) {
-	if (!cert) return '';
-	var bits = [];
-	if (cert.common_name) bits.push('CN: ' + cert.common_name);
-	if (Array.isArray(cert.dns_names) && cert.dns_names.length)
-		bits.push('SAN: ' + cert.dns_names.join(', '));
-	if (cert.not_after) bits.push('到期: ' + cert.not_after);
-	if (cert.status) bits.push('状态: ' + api.certStatusText(cert.status));
-	return bits.join(' · ');
-}
-
 function stripNestedMapStyle(node) {
 	if (!node) return node;
 	node.style.marginTop = '0';
@@ -121,7 +110,6 @@ return baseclass.extend({
 		var hasLoadedOnce = false;
 		var isDirty = false;
 		var busy = false;
-		var certMetaEl = null;
 
 		var entryData = {
 			entry: {
@@ -146,36 +134,14 @@ return baseclass.extend({
 		var pendingBar = E('div', { style: 'display:none;margin-bottom:12px;' });
 		var countdownEl = E('strong', { style: api.MONO_STYLE }, '—');
 
-		var confirmedCell = E('td', { 'class': 'td left', style: api.MONO_STYLE + api.WRAP_STYLE }, '待读取');
-		var previewCell = E('td', { 'class': 'td left', style: api.MONO_STYLE + api.WRAP_STYLE }, '—');
-
-		var summarySection = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
-			E('h3', { style: 'margin-top:0;' }, '入口状态对比'),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td left', style: 'width:28%;font-weight:600;' }, '当前已确认入口'),
-					confirmedCell
-				]),
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td left', style: 'width:28%;font-weight:600;' }, '编辑后预览'),
-					previewCell
-				])
-			])
-		]);
-
 		var mapHost = E('div');
-
-		var reloadBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral'
-		}, '重新读取');
 
 		var applyBtn = E('button', {
 			type: 'button',
-			'class': 'cbi-button cbi-button-positive important'
+			'class': 'cbi-button cbi-button-apply'
 		}, '应用入口配置');
 
-		function setBanner(kind, message) {
+		function setBanner(kind, message, allowRetry) {
 			if (!message) {
 				bannerBox.style.display = 'none';
 				dom.content(bannerBox, []);
@@ -183,12 +149,20 @@ return baseclass.extend({
 			}
 			bannerBox.className = 'alert-message ' + (kind || 'danger');
 			bannerBox.style.display = '';
-			dom.content(bannerBox, [ E('p', { style: api.WRAP_STYLE }, message) ]);
+			var children = [ E('p', { style: api.WRAP_STYLE }, message) ];
+			if (allowRetry) {
+				children.push(E('button', {
+					type: 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					style: 'margin-top:6px;',
+					click: function() { fetchAndReload(); }
+				}, '重试读取'));
+			}
+			dom.content(bannerBox, children);
 		}
 
 		function syncButtons() {
 			var txBlocking = !!(pendingTx && (pendingTx.state === 'pending' || pendingTx.state === 'rollback_failed'));
-			reloadBtn.disabled = busy;
 			applyBtn.disabled = busy || isReadLocked || txBlocking;
 		}
 
@@ -203,39 +177,16 @@ return baseclass.extend({
 		}
 
 		var map = new form.JSONMap(entryData);
-		var s = map.section(
-			form.NamedSection,
-			'entry',
-			'entry',
-			'LuCI 管理入口配置',
-			'受控修改 /etc/config/nginx 的 _lan 监听配置。应用后需在 90 秒内通过新入口确认，超时或取消将自动恢复旧入口。'
-		);
+		var s = map.section(form.NamedSection, 'entry', 'entry');
 		s.addremove = false;
 		s.anonymous = false;
 
 		var o;
 
-		o = s.option(form.Value, 'listen_ip', '监听 IP', '留空表示监听全部 IPv4 地址；修改后请确认仍可访问管理界面。');
-		o.placeholder = '留空监听全部 IPv4，如 198.51.100.1';
-		o.rmempty = true;
-		o.validate = function(section_id, value) {
-			var v = String(value == null ? '' : value).trim();
-			if (!v) return true;
-			return api.isValidIP(v) || '监听 IP 格式无效：请留空或填写合法的 IPv4 / IPv6 地址。';
-		};
-
-		o = s.option(form.Flag, 'ipv6', '监听 IPv6', '仅在“监听 IP”留空时生效，同时监听 [::]。');
-		o.depends('listen_ip', '');
-		o.retain = true;
-		o.rmempty = false;
-
-		o = s.option(form.Flag, 'lan_only', '仅限局域网访问', '开启时保留 restrict_locally，建议保持开启。');
-		o.rmempty = false;
-
 		o = s.option(form.Flag, 'http_enabled', '启用 HTTP');
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'http_port', 'HTTP 端口', '范围 1–65535，不可与 HTTPS 或已启用反代站点端口冲突。');
+		o = s.option(form.Value, 'http_port', 'HTTP 端口');
 		o.depends('http_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(1,65535)';
@@ -250,7 +201,7 @@ return baseclass.extend({
 		o = s.option(form.Flag, 'https_enabled', '启用 HTTPS');
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'https_port', 'HTTPS 端口', '范围 1–65535，不可与 HTTP 或已启用反代站点端口冲突。');
+		o = s.option(form.Value, 'https_port', 'HTTPS 端口');
 		o.depends('https_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(1,65535)';
@@ -269,7 +220,7 @@ return baseclass.extend({
 			return true;
 		};
 
-		var certChoiceOpt = s.option(form.ListValue, '_cert_choice', 'HTTPS 证书', '从 /etc/ssl/acme 选择已有证书，或选择“自定义证书路径”手动输入。');
+		var certChoiceOpt = s.option(form.ListValue, '_cert_choice', 'HTTPS 证书');
 		certChoiceOpt.depends('https_enabled', '1');
 		certChoiceOpt.retain = true;
 		certChoiceOpt.rmempty = false;
@@ -289,7 +240,7 @@ return baseclass.extend({
 			return (parts.length === 2 && isValidSafePath(parts[0]) && isValidSafePath(parts[1])) || '所选证书路径无效。';
 		};
 
-		o = s.option(form.Value, 'cert_path', '自定义证书路径', '绝对路径，如 /etc/ssl/acme/example.test.fullchain.crt');
+		o = s.option(form.Value, 'cert_path', '证书路径');
 		o.depends({ https_enabled: '1', _cert_choice: 'custom' });
 		o.retain = true;
 		o.placeholder = '/etc/ssl/acme/example.test.fullchain.crt';
@@ -300,7 +251,7 @@ return baseclass.extend({
 			return isValidSafePath(value) || '证书路径无效：须为合法绝对路径且不含 .. 或 //。';
 		};
 
-		o = s.option(form.Value, 'key_path', '自定义私钥路径', '绝对路径，如 /etc/ssl/acme/example.test.key');
+		o = s.option(form.Value, 'key_path', '私钥路径');
 		o.depends({ https_enabled: '1', _cert_choice: 'custom' });
 		o.retain = true;
 		o.placeholder = '/etc/ssl/acme/example.test.key';
@@ -311,21 +262,26 @@ return baseclass.extend({
 			return isValidSafePath(value) || '私钥路径无效：须为合法绝对路径且不含 .. 或 //。';
 		};
 
-		o = s.option(form.DummyValue, '_cert_meta', '证书信息');
-		o.depends('https_enabled', '1');
-		o.renderWidget = function() {
-			certMetaEl = E('output', {
-				style: 'display:inline-block;padding-top:6px;color:var(--text-color-medium);font-size:13px;' + api.WRAP_STYLE
-			}, '');
-			updateCertMeta();
-			return certMetaEl;
-		};
-		o.write = function() {};
-		o.remove = function() {};
-
-		o = s.option(form.Flag, 'redirect_https', 'HTTP 跳转 HTTPS', '自动将 HTTP 请求 302 重定向至 HTTPS 端口。');
+		o = s.option(form.Flag, 'redirect_https', 'HTTP 跳转 HTTPS');
 		o.depends({ http_enabled: '1', https_enabled: '1' });
 		o.retain = true;
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'listen_ip', '监听 IP');
+		o.placeholder = '留空监听全部 IPv4';
+		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			var v = String(value == null ? '' : value).trim();
+			if (!v) return true;
+			return api.isValidIP(v) || '监听 IP 格式无效：请留空或填写合法的 IPv4 / IPv6 地址。';
+		};
+
+		o = s.option(form.Flag, 'ipv6', '监听 IPv6');
+		o.depends('listen_ip', '');
+		o.retain = true;
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'lan_only', '仅限局域网访问');
 		o.rmempty = false;
 
 		function liveVal(name) {
@@ -338,91 +294,12 @@ return baseclass.extend({
 			return d == null ? '' : String(d);
 		}
 
-		function updateCertMeta() {
-			if (!certMetaEl) return;
-			var choice = liveVal('_cert_choice');
-			var sel = findCertByChoice(choice);
-			if (sel) {
-				certMetaEl.textContent = certMetaText(sel);
-			} else if (choice === 'custom') {
-				var cp = liveVal('cert_path').trim();
-				var kp = liveVal('key_path').trim();
-				certMetaEl.textContent = (cp || kp)
-					? ('自定义证书：' + (cp || '未填写') + ' · 私钥：' + (kp || '未填写'))
-					: '请输入证书与私钥绝对路径，提交时由设备核验匹配性。';
-			} else {
-				certMetaEl.textContent = certs.length
-					? '请选择 ACME 证书或选择“自定义证书路径”。'
-					: '未在 /etc/ssl/acme 检测到证书，可选择“自定义证书路径”手填。';
-			}
-		}
-
-		function updateConfirmedDisplay() {
-			if (!confirmedEntry || isReadLocked) {
-				dom.content(confirmedCell, [ document.createTextNode(hasLoadedOnce ? '未知（读取失败）' : '尚未读取') ]);
-				return;
-			}
-			var nodes = [ document.createTextNode(api.entrySummary(confirmedEntry)) ];
-			var url = buildEntryUrl(confirmedEntry, false);
-			if (url) {
-				nodes.push(document.createTextNode(' · '));
-				nodes.push(E('a', { href: url, target: '_blank', rel: 'noopener' }, url));
-			}
-			dom.content(confirmedCell, nodes);
-		}
-
-		function updatePreview() {
-			var ip = liveVal('listen_ip').trim();
-			var httpOn = liveVal('http_enabled') === '1';
-			var httpsOn = liveVal('https_enabled') === '1';
-			var httpPort = api.parsePort(liveVal('http_port'));
-			var httpsPort = api.parsePort(liveVal('https_port'));
-			var ipv6On = !ip && liveVal('ipv6') === '1';
-			var redirectOn = httpOn && httpsOn && liveVal('redirect_https') === '1';
-			var lanOnlyOn = liveVal('lan_only') === '1';
-
-			lanWarnBox.style.display = lanOnlyOn ? 'none' : '';
-
-			if (!httpOn && !httpsOn) {
-				previewCell.style.color = 'var(--error-color-high)';
-				previewCell.style.fontWeight = '600';
-				dom.content(previewCell, [ document.createTextNode('未启用任何协议（HTTP 与 HTTPS 至少需启用一项）') ]);
-				return;
-			}
-
-			if (httpOn && httpsOn && !isNaN(httpPort) && !isNaN(httpsPort) && httpPort === httpsPort) {
-				previewCell.style.color = 'var(--error-color-high)';
-				previewCell.style.fontWeight = '600';
-				dom.content(previewCell, [ document.createTextNode('配置冲突：HTTP 与 HTTPS 端口不能同为 ' + httpPort) ]);
-				return;
-			}
-
-			previewCell.style.color = '';
-			previewCell.style.fontWeight = '';
-
-			var draftEntry = {
-				listen_ip: ip,
-				ipv6: ipv6On,
-				http_enabled: httpOn,
-				http_port: isNaN(httpPort) ? (liveVal('http_port').trim() || '?') : httpPort,
-				https_enabled: httpsOn,
-				https_port: isNaN(httpsPort) ? (liveVal('https_port').trim() || '?') : httpsPort,
-				redirect_https: redirectOn,
-				lan_only: lanOnlyOn
-			};
-
-			var nodes = [ document.createTextNode(api.entrySummary(draftEntry)) ];
-			var previewUrl = buildEntryUrl(draftEntry, true);
-			if (previewUrl) {
-				nodes.push(document.createTextNode(' · 预计地址：'));
-				nodes.push(E('span', { style: api.MONO_STYLE }, previewUrl));
-			}
-			dom.content(previewCell, nodes);
+		function updateLanWarning() {
+			lanWarnBox.style.display = (liveVal('lan_only') === '1') ? 'none' : '';
 		}
 
 		function syncLiveUI() {
-			updatePreview();
-			updateCertMeta();
+			updateLanWarning();
 		}
 
 		function populateCertChoices(certList, preferredCertPath, preferredKeyPath, keepExistingSelection) {
@@ -566,18 +443,14 @@ return baseclass.extend({
 
 			var content = [
 				E('p', { style: 'margin-top:0;font-weight:600;' }, [
-					document.createTextNode('管理入口待确认：设备端剩余时间 '),
+					document.createTextNode('新入口待确认 · 剩余 '),
 					countdownEl
 				])
 			];
 
-			if (targetObj) {
-				content.push(E('p', { style: api.MONO_STYLE + api.WRAP_STYLE }, '新入口目标：' + api.entrySummary(targetObj)));
-			}
-
 			if (newUrl) {
 				content.push(E('p', { style: api.WRAP_STYLE }, [
-					document.createTextNode('请先通过新管理入口访问并登录（若有需要），再点击确认：'),
+					document.createTextNode('新地址：'),
 					E('a', {
 						href: newUrl,
 						target: '_blank',
@@ -585,8 +458,6 @@ return baseclass.extend({
 						style: api.MONO_STYLE + 'font-weight:600;'
 					}, newUrl)
 				]));
-			} else {
-				content.push(E('p', {}, '请通过新管理入口访问本页面后点击“确认新入口”，超时未确认将自动恢复旧入口。'));
 			}
 
 			content.push(E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [
@@ -608,8 +479,7 @@ return baseclass.extend({
 				remainingSec = pendingTx ? computeRemainingSec(pendingTx) : 0;
 
 				var errText = api.translateError(entryResp, '读取管理入口配置失败');
-				setBanner('danger', '管理入口读取失败：' + errText + '。已锁定提交（禁止用默认端口覆盖），请点击“重新读取”重试。');
-				updateConfirmedDisplay();
+				setBanner('danger', '管理入口读取失败：' + errText + '。已锁定提交（防止用默认端口覆盖）。', true);
 				renderPendingBar();
 				syncButtons();
 				return false;
@@ -623,8 +493,7 @@ return baseclass.extend({
 
 			if (!currentVersion || !confirmedEntry) {
 				isReadLocked = true;
-				setBanner('danger', '管理入口响应缺少版本或配置字段，已锁定提交，请点击“重新读取”重试。');
-				updateConfirmedDisplay();
+				setBanner('danger', '管理入口响应缺少版本或配置字段，已锁定提交。', true);
 				renderPendingBar();
 				syncButtons();
 				return false;
@@ -644,7 +513,6 @@ return baseclass.extend({
 				isDirty = false;
 			}
 
-			updateConfirmedDisplay();
 			renderPendingBar();
 			syncButtons();
 			return true;
@@ -657,7 +525,6 @@ return baseclass.extend({
 				if (mapNode.parentNode !== mapHost)
 					dom.content(mapHost, [ mapNode ]);
 				syncLiveUI();
-				updateConfirmedDisplay();
 				renderPendingBar();
 				syncButtons();
 				return node;
@@ -671,8 +538,7 @@ return baseclass.extend({
 			if (entryResp == null) {
 				hasLoadedOnce = false;
 				isReadLocked = true;
-				setBanner('info', '正在读取管理入口配置，请稍候或点击“重新读取”。');
-				updateConfirmedDisplay();
+				setBanner('info', '正在读取管理入口配置，请稍候…');
 				renderPendingBar();
 				syncButtons();
 				return renderMap();
@@ -719,7 +585,6 @@ return baseclass.extend({
 				onUpdated(entryResp, certs);
 			}
 
-			updateConfirmedDisplay();
 			renderPendingBar();
 			syncButtons();
 		}
@@ -758,33 +623,6 @@ return baseclass.extend({
 			});
 		}
 
-		function handleReloadClick() {
-			if (busy) return;
-			if (!isDirty) {
-				fetchAndReload();
-				return;
-			}
-			ui.showModal('放弃未保存草稿', [
-				E('p', {}, '当前管理入口表单存在未应用的修改。重新读取将覆盖草稿内容，确定继续吗？'),
-				E('div', { 'class': 'right' }, [
-					E('button', {
-						type: 'button',
-						'class': 'cbi-button cbi-button-neutral',
-						click: ui.hideModal
-					}, '取消'),
-					' ',
-					E('button', {
-						type: 'button',
-						'class': 'cbi-button cbi-button-negative',
-						click: function() {
-							ui.hideModal();
-							isDirty = false;
-							fetchAndReload();
-						}
-					}, '放弃修改并重新读取')
-				])
-			]);
-		}
 
 		function performConfirm(txId) {
 			if (busy || !txId) return;
@@ -814,9 +652,8 @@ return baseclass.extend({
 				});
 			}).then(function(proofRes) {
 				if (!proofRes || !proofRes.ok || !proofRes.proof) {
-					var pErr = api.translateError(proofRes, '获取新入口确认凭据失败，请确认当前正通过新管理入口访问');
-					setBanner('danger', '确认新入口失败：' + pErr);
-					ui.addNotification(null, E('p', '确认新入口失败：' + pErr), 'danger');
+					var pErr = api.translateError(proofRes, '请先通过新管理入口访问后再确认');
+					setBanner('danger', '确认失败：' + pErr);
 					return null;
 				}
 				return api.callEntryConfirm(txId, proofRes.proof);
@@ -824,16 +661,14 @@ return baseclass.extend({
 				if (!confirmRes) return;
 				if (confirmRes.ok === false || (confirmRes.state && confirmRes.state !== 'confirmed')) {
 					var cErr = api.translateError(confirmRes, '确认新入口失败');
-					setBanner('danger', '确认新入口失败：' + cErr);
-					ui.addNotification(null, E('p', '确认新入口失败：' + cErr), 'danger');
+					setBanner('danger', '确认失败：' + cErr);
 					return;
 				}
-				setBanner('info', '新管理入口已确认并永久生效。');
+				setBanner('', '');
 				ui.addNotification(null, E('p', '新管理入口已确认并生效。'), 'info');
 			}).catch(function(err) {
 				var msg = api.translateError(err, String(err));
-				setBanner('danger', '确认新入口异常：' + msg);
-				ui.addNotification(null, E('p', '确认新入口异常：' + msg), 'danger');
+				setBanner('danger', '确认异常：' + msg);
 			}).finally(function() {
 				return api.callEntryGet().catch(function(err) {
 					return { ok: false, error: err && err.message ? err.message : String(err) };
@@ -859,16 +694,14 @@ return baseclass.extend({
 				var errCode = res && (res.error_code || res.error);
 				if (state === 'rollback_failed' || errCode === 'ROLLBACK_FAILED' || !res || res.ok === false) {
 					var rbErr = api.translateError(res || 'ROLLBACK_FAILED', '取消并恢复旧入口失败，恢复资料已保留');
-					setBanner('danger', '恢复旧入口失败：' + rbErr);
-					ui.addNotification(null, E('p', '恢复旧入口失败：' + rbErr), 'danger');
+					setBanner('danger', '恢复失败：' + rbErr);
 					return;
 				}
-				setBanner('info', '已取消待确认变更并恢复旧管理入口。');
-				ui.addNotification(null, E('p', '已取消变更并恢复旧管理入口。'), 'info');
+				setBanner('', '');
+				ui.addNotification(null, E('p', '已取消变更并恢复原入口。'), 'info');
 			}).catch(function(err) {
 				var msg = api.translateError(err, String(err));
-				setBanner('danger', '恢复旧入口异常：' + msg);
-				ui.addNotification(null, E('p', '恢复旧入口异常：' + msg), 'danger');
+				setBanner('danger', '恢复异常：' + msg);
 			}).finally(function() {
 				return api.callEntryGet().catch(function(err) {
 					return { ok: false, error: err && err.message ? err.message : String(err) };
@@ -886,7 +719,7 @@ return baseclass.extend({
 		function submit() {
 			if (busy) return;
 			if (isReadLocked || !currentVersion) {
-				setBanner('danger', '管理入口尚未成功读取或版本缺失，禁止提交。请先点击“重新读取”。');
+				setBanner('danger', '管理入口尚未成功读取或版本缺失，禁止提交。', true);
 				syncButtons();
 				return;
 			}
@@ -971,8 +804,7 @@ return baseclass.extend({
 				return api.callEntryApply(payload).then(function(res) {
 					if (!res || res.ok === false || res.error || res.error_code) {
 						var msg = api.translateError(res, '应用管理入口配置失败');
-						setBanner('danger', '应用入口配置失败：' + msg + '（当前草稿已保留，可修改后重试）');
-						ui.addNotification(null, E('p', '应用入口配置失败：' + msg), 'danger');
+						setBanner('danger', '应用失败：' + msg);
 						return;
 					}
 
@@ -986,15 +818,13 @@ return baseclass.extend({
 					};
 					remainingSec = computeRemainingSec(pendingTx);
 
+					setBanner('', '');
 					renderPendingBar();
 					syncButtons();
-					setBanner('info', '候选管理入口已临时生效，请立即通过新地址确认；超时未确认将自动回滚。');
-					ui.addNotification(null, E('p', '候选管理入口已应用，请在倒计时结束前点击“确认新入口”。'), 'warning');
 					onUpdated(res, certs);
 				}).catch(function(err) {
 					var msg = api.translateError(err, String(err));
-					setBanner('danger', '应用入口配置异常：' + msg + '（当前草稿已保留）');
-					ui.addNotification(null, E('p', '应用入口配置异常：' + msg), 'danger');
+					setBanner('danger', '应用异常：' + msg);
 				}).finally(function() {
 					busy = false;
 					applyBtn.textContent = '应用入口配置';
@@ -1014,7 +844,6 @@ return baseclass.extend({
 
 		mapHost.addEventListener('input', markDirtyAndSync);
 		mapHost.addEventListener('change', markDirtyAndSync);
-		reloadBtn.addEventListener('click', handleReloadClick);
 		applyBtn.addEventListener('click', submit);
 
 		if (Array.isArray(opts.initialCerts))
@@ -1023,31 +852,18 @@ return baseclass.extend({
 			applyEntryResponseState(opts.initialEntry, true);
 		else {
 			isReadLocked = true;
-			setBanner('info', '切换至“管理入口”页签后自动读取当前配置。');
-			updateConfirmedDisplay();
+			setBanner('info', '正在读取管理入口配置，请稍候…');
 			syncButtons();
 		}
 
-		var actionBar = E('div', {
-			'class': 'cbi-section',
-			style: 'margin-top:12px;'
-		}, [
-			E('div', {
-				style: 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;'
-			}, [
-				E('span', { 'class': 'cbi-value-description' }, '独立操作 /etc/config/nginx，支持 90 秒限时确认与超时自动恢复。'),
-				E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [
-					reloadBtn,
-					applyBtn
-				])
-			])
+		var actionBar = E('div', { 'class': 'cbi-page-actions' }, [
+			applyBtn
 		]);
 
 		var node = E('div', { 'class': 'guardlab-entry-panel' }, [
 			bannerBox,
 			lanWarnBox,
 			pendingBar,
-			summarySection,
 			mapHost,
 			actionBar
 		]);

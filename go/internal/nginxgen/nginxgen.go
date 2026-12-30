@@ -769,6 +769,31 @@ func probeRegexForPath(p string) string {
 	return "~*^" + escaped + "($|/)"
 }
 
+// Only 497 enters this location. Capture the validated DNS name without the
+// client-supplied port, even when this site is the implicit default server.
+func renderHTTPSRedirect(b *strings.Builder, site config.SiteConfig) {
+	port := ""
+	if site.ListenPort != 443 {
+		port = fmt.Sprintf(":%d", site.ListenPort)
+	}
+	b.WriteString("    error_page 497 = @gl_https;\n")
+	b.WriteString("    location @gl_https {\n")
+	b.WriteString("        if ($request_uri !~ ^/) { return 444; }\n")
+	for _, domain := range site.Domains {
+		suffix, wildcard := strings.CutPrefix(domain, "*.")
+		pattern := strings.ReplaceAll(suffix, ".", "[.]")
+		if wildcard {
+			// Like nginx server_name, allow one or more complete labels.
+			pattern = `(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+` + pattern
+		}
+		fmt.Fprintf(b, "        if ($http_host ~* \"^(%s)[.]?(?::[0-9]{1,5})?$\") {\n", pattern)
+		fmt.Fprintf(b, "            return 307 https://$1%s$request_uri;\n", port)
+		b.WriteString("        }\n")
+	}
+	b.WriteString("        return 444;\n")
+	b.WriteString("    }\n")
+}
+
 func renderGuardLabConf(sites []validatedSite, groups []ListenerGroup, extraProbes []string, linkageMode, sockPath string) string {
 	var b strings.Builder
 	b.WriteString(ManagedHeader + "\n\n")
@@ -894,6 +919,9 @@ func renderGuardLabConf(sites []validatedSite, groups []ListenerGroup, extraProb
 			b.WriteString("    ssl_session_timeout 1d;\n")
 			b.WriteString("    ssl_session_tickets off;\n")
 			b.WriteString("    http2 on;\n")
+			if s.cfg.ForceHTTPS {
+				renderHTTPSRedirect(&b, s.cfg)
+			}
 			if s.cfg.HSTS {
 				b.WriteString("    add_header Strict-Transport-Security \"max-age=31536000\" always;\n")
 			}

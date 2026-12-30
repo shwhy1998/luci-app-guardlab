@@ -18,16 +18,16 @@ var GEOIP_MODE_LABELS = {
 };
 
 var LINKAGE_MODE_LABELS = {
-	off: '关闭 (off)',
-	monitor: '仅观察 (monitor)',
-	active: '主动封禁 (active)'
+	off: '关闭',
+	monitor: '仅观察',
+	active: '主动封禁'
 };
 
 var DEGRADED_REASON_LABELS = {
-	firewall_disabled: '防火墙未启用',
-	wan_unverified: 'WAN 保护信息未确认',
-	wan_not_verified: 'WAN 保护信息未确认',
-	watch_not_running: '联动守护进程未运行',
+	firewall_disabled: '入站防护未启用',
+	wan_unverified: '未确认外网接口',
+	wan_not_verified: '未确认外网接口',
+	watch_not_running: '联动服务未运行',
 	linkage_off: '联动模式已关闭'
 };
 
@@ -45,19 +45,6 @@ function getWanIfacesFromStatus(st) {
 		return st.firewall.wan_ifaces;
 	if (Array.isArray(st.wan_ifaces))
 		return st.wan_ifaces;
-	return [];
-}
-
-function getAutoExemptPortsFromStatus(st) {
-	if (!st || typeof st !== 'object') return [];
-	if (st.firewall && Array.isArray(st.firewall.auto_exempt_ports))
-		return st.firewall.auto_exempt_ports;
-	if (st.firewall && Array.isArray(st.firewall.applied_auto_exempt_ports))
-		return st.firewall.applied_auto_exempt_ports;
-	if (Array.isArray(st.auto_exempt_ports))
-		return st.auto_exempt_ports;
-	if (st.nginx && Array.isArray(st.nginx.auto_exempt_ports))
-		return st.nginx.auto_exempt_ports;
 	return [];
 }
 
@@ -271,220 +258,91 @@ return baseclass.extend({
 		opts = opts || {};
 		var lastStatus = opts.initialStatus || {};
 		var lastFeeds = opts.initialFeeds || null;
-		var onSync = typeof opts.onSync === 'function' ? opts.onSync : null;
-		var busy = false;
-
-		var feedsTableBox = E('div');
-		var feedsMetaBox = E('div', { 'class': 'cbi-section-descr', style: 'margin-bottom:8px;' });
-		var syncBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-action',
-			click: function() {
-				if (busy || !onSync) return;
-				var ret = onSync();
-				if (ret && typeof ret.then === 'function') {
-					setBusy(true);
-					ret.then(function() { setBusy(false); }, function() { setBusy(false); });
-				}
-			}
-		}, '立即同步情报');
-
-		var feedsStatusNode = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
-			E('div', { style: 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;' }, [
-				E('h3', { style: 'margin:0;' }, '威胁情报与 GeoIP 数据源状态'),
-				syncBtn
-			]),
-			feedsMetaBox,
-			feedsTableBox
-		]);
-
-		var geoipStatusNode = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' });
-		var autoExemptPortsNode = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' });
+		var geoipStatusNode = E('div', { 'class': 'cbi-section', style: 'margin-top:8px;display:none;' });
+		var geoRulePaneHost = E('div', { style: 'margin-top:12px;' });
 		var listConflictNode = E('div', { 'class': 'alert-message warning', style: 'display:none;' });
-		var linkageBannerNode = E('div', { 'class': 'alert-message info', style: 'display:none;' });
+		var linkageBannerNode = E('div', { 'class': 'alert-message warning', style: 'display:none;margin-bottom:10px;' });
+		var linkagePaneHost = E('div');
 
-		function setBusy(nextBusy) {
-			busy = !!nextBusy;
-			syncBtn.disabled = busy;
-			syncBtn.textContent = busy ? '同步中…' : '立即同步情报';
-		}
+		function setBusy() {}
 
 		function formatWanDesc(st) {
 			var wanList = getWanIfacesFromStatus(st);
-			var liveText = wanList.length ? wanList.join(', ') : '未检测到活跃 WAN 接口';
+			var liveText = wanList.length ? wanList.join(', ') : '未检测到活跃外网接口';
 			return [
-				document.createTextNode('留空自动识别默认 WAN 出口（如 pppoe-wan）。当前识别/生效接口：'),
+				document.createTextNode('留空自动识别默认外网接口（如 pppoe-wan）。当前生效：'),
 				E('span', { 'data-gl-wan-live': '1', style: api.MONO_STYLE }, liveText)
 			];
-		}
-
-		function renderFeedsTable(feedsResp) {
-			var rep = extractFeedsReport(feedsResp, lastStatus);
-			var sources = Array.isArray(rep.sources) ? rep.sources : [];
-			var rowsSources = sources.filter(function(s) {
-				return s && s.id !== 'sync_report';
-			});
-
-			var metaParts = [];
-			if (rep.time)
-				metaParts.push('最近同步：' + api.fmtTime(rep.time));
-			else
-				metaParts.push('暂无同步记录');
-			if (rep.proxy_used)
-				metaParts.push('已通过本地代理拉取');
-			dom.content(feedsMetaBox, [ E('span', { style: api.MONO_STYLE }, metaParts.join(' · ')) ]);
-
-			if (!rowsSources.length) {
-				dom.content(feedsTableBox, [
-					E('p', { 'class': 'cbi-section-descr', style: 'margin:0;' },
-						'尚无数据源状态记录，可点击右上角“立即同步情报”进行首次拉取。')
-				]);
-				return;
-			}
-
-			var trs = [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', { 'class': 'th' }, '源名称'),
-					E('th', { 'class': 'th' }, 'IPv4 / IPv6 数量'),
-					E('th', { 'class': 'th' }, '最近尝试'),
-					E('th', { 'class': 'th' }, '最近成功'),
-					E('th', { 'class': 'th' }, '状态')
-				])
-			];
-
-			rowsSources.forEach(function(src) {
-				var name = src.display_name || src.name || (src.id === 'mmdb' ? 'GeoLite2 归属地数据库 (MMDB)' : src.id) || '未知数据源';
-				var isMMDB = src.id === 'mmdb' || src.kind === 'mmdb';
-				var countsText = (isMMDB && !src.v4_count && !src.v6_count)
-					? '—'
-					: (api.fmtNum(src.v4_count || 0) + ' / ' + api.fmtNum(src.v6_count || 0));
-
-				var attemptText = api.fmtTime(src.last_attempt_at || rep.time || '');
-				var successText = api.fmtTime(src.last_success_at || (src.ok ? (src.last_attempt_at || rep.time || '') : ''));
-
-				var stCode = String(src.status || '').toLowerCase();
-				var statusText = '无可用数据';
-				if (stCode === 'ok' || (!stCode && src.ok))
-					statusText = '正常';
-				else if (stCode === 'cached' || (!stCode && src.cached))
-					statusText = '旧缓存';
-
-				var statusCell = [ E('span', { 'class': 'label' }, statusText) ];
-				if (src.error) {
-					statusCell.push(E('div', {
-						'class': 'cbi-value-description',
-						style: api.WRAP_STYLE
-					}, String(src.error)));
-				}
-
-				trs.push(E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td', style: api.WRAP_STYLE }, name),
-					E('td', { 'class': 'td', style: api.MONO_STYLE }, countsText),
-					E('td', { 'class': 'td', style: api.MONO_STYLE }, attemptText),
-					E('td', { 'class': 'td', style: api.MONO_STYLE }, successText),
-					E('td', { 'class': 'td' }, statusCell)
-				]));
-			});
-
-			dom.content(feedsTableBox, [ E('table', { 'class': 'table' }, trs) ]);
 		}
 
 		function renderGeoipStatus(st, feedsResp) {
 			st = st || {};
 			var fw = st.firewall || {};
-			var geo = st.geoip || {};
-			var mode = firstDefined(geo.mode, st.geoip_mode, uci.get('guardlab', 'main', 'geoip_mode'), 'off');
+			var geo = extractFeedsReport(feedsResp, st).geoip || st.geoip || {};
+			var mode = firstDefined(fw.geoip_mode, st.geoip_mode, geo.mode, uci.get('guardlab', 'main', 'geoip_mode'), 'off');
 			mode = String(mode || 'off').toLowerCase();
 			var fwActive = !!firstDefined(fw.active, st.active, false);
 
-			var v4Count = firstDefined(geo.v4_count, st.geo_v4, fw.applied_counts && fw.applied_counts.geo_v4, 0);
-			var v6Count = firstDefined(geo.v6_count, st.geo_v6, fw.applied_counts && fw.applied_counts.geo_v6, 0);
+			var v4Count = firstDefined(fw.geo_v4, st.geo_v4, fw.applied_counts && fw.applied_counts.geo_v4, geo.v4_count, 0);
+			var v6Count = firstDefined(fw.geo_v6, st.geo_v6, fw.applied_counts && fw.applied_counts.geo_v6, geo.v6_count, 0);
 
 			var missingV4 = Array.isArray(geo.missing_v4_countries) ? geo.missing_v4_countries.slice() : [];
 			var missingV6 = Array.isArray(geo.missing_v6_countries) ? geo.missing_v6_countries.slice() : [];
 
-			var rep = extractFeedsReport(feedsResp, st);
-			var sources = Array.isArray(rep.sources) ? rep.sources : [];
-			if (!missingV4.length || !missingV6.length) {
-				sources.forEach(function(src) {
-					if (!src || (src.status !== 'unavailable' && (src.ok || src.cached))) return;
-					if (src.kind === 'geo_v4' || String(src.id || '').indexOf('geo_v4_') === 0) {
-						var cc4 = String(src.id || '').replace(/^geo_v4_/, '').toUpperCase();
-						if (cc4 && missingV4.indexOf(cc4) === -1) missingV4.push(cc4);
-					}
-					if (src.kind === 'geo_v6' || String(src.id || '').indexOf('geo_v6_') === 0) {
-						var cc6 = String(src.id || '').replace(/^geo_v6_/, '').toUpperCase();
-						if (cc6 && missingV6.indexOf(cc6) === -1) missingV6.push(cc6);
-					}
-				});
-			}
-
 			var v4Complete = firstDefined(geo.v4_complete, missingV4.length === 0 && (mode === 'off' || Number(v4Count) > 0));
 			var v6Complete = firstDefined(geo.v6_complete, missingV6.length === 0 && (mode === 'off' || Number(v6Count) > 0));
 
-			var v4Active = firstDefined(geo.v4_active, fw.geo_v4_active, fwActive && mode !== 'off' && Number(v4Count) > 0);
-			var v6Active = firstDefined(geo.v6_active, fw.geo_v6_active, fwActive && mode !== 'off' && Number(v6Count) > 0);
+			var v4Active = firstDefined(fw.geo_v4_active, geo.v4_active, fwActive && mode !== 'off' && Number(v4Count) > 0);
+			var v6Active = firstDefined(fw.geo_v6_active, geo.v6_active, fwActive && mode !== 'off' && Number(v6Count) > 0);
 
-			var modeLabel = GEOIP_MODE_LABELS[mode] || mode;
-			var rows = [
-				api.kvRow('地区过滤策略', E('strong', {}, modeLabel))
-			];
-
-			if (mode !== 'off') {
-				rows.push(api.kvRow('IPv4 数据与规则', [
-					E('strong', {}, v4Active ? '已生效' : '未生效'),
-					E('span', { style: api.MONO_STYLE }, ' · ' + api.fmtNum(v4Count) + ' 条网段'),
-					document.createTextNode(' · 完整性：' + (v4Complete ? '完整' : ('缺失 ' + (missingV4.length ? missingV4.join(', ') : '部分地区数据'))))
-				]));
-				rows.push(api.kvRow('IPv6 数据与规则', [
-					E('strong', {}, v6Active ? '已生效' : '未生效'),
-					E('span', { style: api.MONO_STYLE }, ' · ' + api.fmtNum(v6Count) + ' 条网段'),
-					document.createTextNode(' · 完整性：' + (v6Complete ? '完整' : ('缺失 ' + (missingV6.length ? missingV6.join(', ') : '部分地区数据'))))
-				]));
-			}
-
-			var children = [
-				E('h3', { style: 'margin-top:0;' }, '地区过滤完整性与生效状态'),
-				E('table', { 'class': 'table' }, rows)
-			];
-
-			var warningText = firstDefined(geo.warning, fw.geo_warning, '');
-			if (!warningText && mode === 'allow') {
+			// This warning covers all rules. Keep it separate from global family counts.
+			var warningText = fw.geo_warning || geo.warning || '';
+			if (!warningText && mode === 'allow' && fwActive) {
 				var incompleteFamilies = [];
 				if (!v4Complete || !v4Active) incompleteFamilies.push('IPv4');
 				if (!v6Complete || !v6Active) incompleteFamilies.push('IPv6');
 				if (incompleteFamilies.length) {
-					warningText = '仅允许模式检测到 ' + incompleteFamilies.join(' / ') +
-						' 地区数据不完整或为空，为防止误封锁断网，' + incompleteFamilies.join(' / ') +
-						' 仅允许限制当前未激活；请先同步情报并确认所选国家/地区缓存完整。';
+					warningText = '当前 ' + incompleteFamilies.join(' / ') +
+						' 地区数据不完整，为防误封断网已暂缓生效，请先到“概览”点击同步情报。';
 				}
 			}
 
+			if (mode === 'off' && !warningText) {
+				geoipStatusNode.style.display = 'none';
+				dom.content(geoipStatusNode, []);
+				return;
+			}
+
+			var rows = [];
+			if (mode !== 'off') {
+				rows.push(api.kvRow('IPv4 规则', [
+					E('strong', {}, v4Active ? '已生效' : '未生效'),
+					E('span', { style: api.MONO_STYLE }, ' · ' + api.fmtNum(v4Count) + ' 条网段'),
+					v4Complete ? document.createTextNode('') : document.createTextNode(' · 缺失 ' + (missingV4.length ? missingV4.join(', ') : '部分地区'))
+				]));
+				rows.push(api.kvRow('IPv6 规则', [
+					E('strong', {}, v6Active ? '已生效' : '未生效'),
+					E('span', { style: api.MONO_STYLE }, ' · ' + api.fmtNum(v6Count) + ' 条网段'),
+					v6Complete ? document.createTextNode('') : document.createTextNode(' · 缺失 ' + (missingV6.length ? missingV6.join(', ') : '部分地区'))
+				]));
+			}
+
+			var children = [];
+			if (rows.length) {
+				children.push(E('h3', { style: 'margin-top:0;' }, '全局过滤生效状态'));
+				children.push(E('table', { 'class': 'table' }, rows));
+			}
 			if (warningText) {
-				children.push(E('div', { 'class': 'alert-message warning', style: 'margin-top:8px;margin-bottom:0;' }, [
+				children.push(E('div', { 'class': 'alert-message warning', style: (rows.length ? 'margin-top:8px;' : '') + 'margin-bottom:0;' }, [
 					E('p', { style: 'margin:0;' }, warningText)
 				]));
 			}
 
+			geoipStatusNode.style.display = '';
 			dom.content(geoipStatusNode, children);
 		}
 
-		function renderAutoExemptPorts(st) {
-			st = st || {};
-			var ports = getAutoExemptPortsFromStatus(st);
-			var autoOn = uci.get('guardlab', 'main', 'auto_exempt_nginx') !== '0';
-			var portText = ports.length ? ('TCP ' + ports.join(', ')) : '无';
 
-			dom.content(autoExemptPortsNode, [
-				E('h3', { style: 'margin-top:0;' }, '自动豁免端口（只读）'),
-				E('div', { 'class': 'cbi-section-descr' },
-					'以下端口由已启用且访问范围不是“仅限局域网”的 Nginx 反代站点自动派生，与下方“手动防扫描豁免端口”相互独立；仅跳过内核防扫描与动态封禁，绝不跳过威胁情报/黑名单/联动封禁。'),
-				E('table', { 'class': 'table' }, [
-					api.kvRow('自动豁免开关', autoOn ? '已开启' : '已关闭'),
-					api.kvRow('已确认自动豁免 TCP 端口', E('span', { style: api.MONO_STYLE }, portText))
-				])
-			]);
-		}
 
 		function renderLinkageBanner(st) {
 			st = st || {};
@@ -516,36 +374,42 @@ return baseclass.extend({
 			var reasonText = DEGRADED_REASON_LABELS[reason] || reason;
 			var isDegraded = (configuredMode !== effectiveMode) || !!reasonText;
 
-			linkageBannerNode.className = isDegraded ? 'alert-message warning' : 'alert-message info';
-			linkageBannerNode.style.display = '';
-
-			var lines = [
-				E('p', { style: 'margin:0 0 4px 0;' }, [
-					E('strong', {}, '联动运行状态：'),
-					document.createTextNode('当前设定模式 '),
-					E('strong', {}, LINKAGE_MODE_LABELS[configuredMode] || configuredMode),
-					document.createTextNode(' · 实际运行模式 '),
-					E('strong', {}, LINKAGE_MODE_LABELS[effectiveMode] || effectiveMode),
-					reasonText ? document.createTextNode('（降级原因：' + reasonText + '）') : document.createTextNode('')
-				])
-			];
-
-			if (link.received != null || link.triggered != null || link.monitor_bans != null) {
-				var statLine = '收包 ' + api.fmtNum(link.received || 0) +
-					' · 豁免 ' + api.fmtNum(link.exempted || 0) +
-					' · 封禁 ' + api.fmtNum(link.triggered || 0) +
-					' · 观察 ' + api.fmtNum(link.monitor_bans || 0) +
-					' · 追踪 ' + api.fmtNum(link.tracked_ips || 0) + ' IP';
-				lines.push(E('p', { style: 'margin:0;' + api.MONO_STYLE }, statLine));
+			if (!isDegraded) {
+				linkageBannerNode.style.display = 'none';
+				dom.content(linkageBannerNode, []);
+				return;
 			}
 
-			dom.content(linkageBannerNode, lines);
+			linkageBannerNode.className = 'alert-message warning';
+			linkageBannerNode.style.display = '';
+			dom.content(linkageBannerNode, [
+				E('p', { style: 'margin:0;' }, [
+					E('strong', {}, '联动封禁已降级：'),
+					document.createTextNode('设定为' + (LINKAGE_MODE_LABELS[configuredMode] || configuredMode) +
+						'，当前实际为' + (LINKAGE_MODE_LABELS[effectiveMode] || effectiveMode) +
+						(reasonText ? ('（' + reasonText + '）') : '') + '。')
+				])
+			]);
 		}
 
-		// --- Main Firewall Form Map (5 native sub-tabs) ---
+		function stripNestedLinkageStyle(node) {
+			if (!node) return node;
+			node.style.margin = '0';
+			node.style.padding = '0';
+			var sec = node.querySelector('.cbi-section');
+			if (sec) {
+				sec.style.margin = '0';
+				sec.style.padding = '0';
+				sec.style.border = '0';
+				sec.style.boxShadow = 'none';
+				sec.style.background = 'transparent';
+			}
+			return node;
+		}
+
+		// --- Main Firewall Form Map (6 native sub-tabs) ---
 		var map = new form.Map('guardlab');
-		var s = map.section(form.NamedSection, 'main', 'guardlab', '入站防火墙',
-			'配置 WAN 入站防护、威胁情报订阅、地区过滤、防扫描与永久黑白名单；修改后点击底部“保存并应用”生效。');
+		var s = map.section(form.NamedSection, 'main', 'guardlab', null);
 		s.addremove = false;
 		s.anonymous = false;
 
@@ -553,13 +417,14 @@ return baseclass.extend({
 		s.tab('feeds', '威胁情报');
 		s.tab('geoip', '地区过滤');
 		s.tab('antiscan', '防扫描');
+		s.tab('linkage', '联动封禁');
 		s.tab('lists', '黑白名单');
 
 		var o;
 
 		// 1) basic
 		o = s.taboption('basic', form.Flag, 'enabled', '启用入站防护',
-			'关闭防火墙不会停止反代站点；已开启的联动封禁将自动降级为仅观察。');
+			'关闭后不会停止反代站点；已开启的联动封禁会自动降级为仅观察。');
 		o.default = '0';
 		o.rmempty = false;
 
@@ -577,17 +442,14 @@ return baseclass.extend({
 			return true;
 		};
 
-		o = s.taboption('basic', form.Flag, 'auto_exempt_nginx', '自动豁免已生效反代端口',
-			'开启后，已启用且访问范围不是“仅限局域网”的反代站点 TCP 端口将自动跳过动态防扫描与动态封禁，绝不跳过威胁情报、永久黑名单或联动封禁。');
+
+		o = s.taboption('basic', form.Flag, 'log_enabled', '记录拦截日志',
+			'按下方速率抽样记录被拦截的入站连接。');
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.taboption('basic', form.Flag, 'log_enabled', '记录拦截日志（限速采样）');
-		o.default = '1';
-		o.rmempty = false;
-
-		o = s.taboption('basic', form.Value, 'log_rate', '日志采样速率',
-			'格式为 <1..1000>/<second|minute|hour>，例如 5/minute、10/minute。');
+		o = s.taboption('basic', form.Value, 'log_rate', '日志记录速率',
+			'例如 5/minute、10/minute，支持 second / minute / hour。');
 		o.depends('log_enabled', '1');
 		o.retain = true;
 		o.default = '5/minute';
@@ -596,13 +458,13 @@ return baseclass.extend({
 			var raw = String(value == null ? '' : value).trim();
 			var logOn = this.section.formvalue(section_id, 'log_enabled');
 			if (!raw)
-				return logOn === '1' ? '启用拦截日志时必须填写采样速率，例如 5/minute。' : true;
+				return logOn === '1' ? '启用拦截日志时必须填写记录速率，例如 5/minute。' : true;
 			var m = LOG_RATE_RE.exec(raw);
 			if (!m)
-				return '采样速率格式无效，须为 <1..1000>/<second|minute|hour>。';
+				return '格式无效，请填写如 5/minute、10/second。';
 			var n = Number(m[1]);
 			if (!Number.isInteger(n) || n < 1 || n > 1000)
-				return '采样速率数值须在 1 到 1000 之间。';
+				return '数值须在 1 到 1000 之间。';
 			return true;
 		};
 		o.write = function(section_id, formvalue) {
@@ -611,36 +473,38 @@ return baseclass.extend({
 		};
 
 		// 2) feeds
-		function addFeedFlag(id, title, desc) {
-			var f = s.taboption('feeds', form.Flag, '_feed_' + id, title, desc);
-			f.rmempty = false;
-			f.cfgvalue = function(section_id) {
-				var cur = api.toArray(uci.get('guardlab', section_id, 'feeds'));
-				return cur.indexOf(id) !== -1 ? '1' : '0';
-			};
-			f.write = function(section_id, value) {
-				var cur = api.toArray(uci.get('guardlab', section_id, 'feeds'));
-				var next = [];
-				var seen = {};
-				cur.forEach(function(x) {
-					if (x && x !== id && !seen[x]) {
-						seen[x] = true;
-						next.push(x);
-					}
-				});
-				if (value === '1' && !seen[id])
-					next.push(id);
-				uci.set('guardlab', section_id, 'feeds', next);
-			};
-			f.remove = function(section_id) { f.write(section_id, '0'); };
-			return f;
-		}
+		o = s.taboption('feeds', form.ListValue, '_builtin_feeds', '内置情报源',
+			'包含 LittleJake（IPv4/IPv6 聚合）与 Spamhaus DROPv6（恶意 IPv6）。');
+		o.value('all', '全部开启（推荐）');
+		o.value('littlejake_all', '仅 LittleJake');
+		o.value('spamhaus_dropv6', '仅 Spamhaus DROPv6');
+		o.value('none', '关闭');
+		o.default = 'all';
+		o.rmempty = false;
+		o.cfgvalue = function(section_id) {
+			var cur = api.toArray(uci.get('guardlab', section_id, 'feeds'))
+				.map(function(v) { return String(v || '').trim(); });
+			var hasLJ = cur.indexOf('littlejake_all') !== -1;
+			var hasSH = cur.indexOf('spamhaus_dropv6') !== -1;
+			if (hasLJ && hasSH) return 'all';
+			if (hasLJ) return 'littlejake_all';
+			if (hasSH) return 'spamhaus_dropv6';
+			return 'none';
+		};
+		o.write = function(section_id, formvalue) {
+			var next = [];
+			if (formvalue === 'all')
+				next = [ 'littlejake_all', 'spamhaus_dropv6' ];
+			else if (formvalue === 'littlejake_all' || formvalue === 'spamhaus_dropv6')
+				next = [ formvalue ];
+			uci.set('guardlab', section_id, 'feeds', next);
+		};
+		o.remove = function(section_id) {
+			uci.set('guardlab', section_id, 'feeds', []);
+		};
 
-		addFeedFlag('littlejake_all', '订阅 LittleJake 全量聚合', '国内 USTC + 主流国际威胁源聚合（IPv4 + IPv6）。');
-		addFeedFlag('spamhaus_dropv6', '订阅 Spamhaus DROPv6', '权威恶意 IPv6 网段列表。');
-
-		o = s.taboption('feeds', form.DynamicList, 'custom_feeds', '自定义订阅 URL',
-			'仅支持 http:// 或 https:// 纯文本 IP/CIDR 列表 URL，不能包含空格或控制字符。');
+		o = s.taboption('feeds', form.DynamicList, 'custom_feeds', '自定义订阅地址',
+			'支持 http:// 或 https:// 纯文本 IP/网段列表。');
 		o.placeholder = 'https://example.test/blocklist.txt';
 		o.validate = function(section_id, value) {
 			var list = api.toArray(value);
@@ -648,33 +512,71 @@ return baseclass.extend({
 				var u = String(list[i] == null ? '' : list[i]).trim();
 				if (!u) continue;
 				if (!isValidHTTPURL(u))
-					return '自定义订阅 URL 格式无效（须为 http:// 或 https:// 且无空白字符）：' + u;
+					return '订阅地址格式无效（须为 http:// 或 https://）';
 			}
 			return true;
 		};
 
-		o = s.taboption('feeds', form.Flag, 'auto_update', '每日自动更新订阅',
-			'开启后每日定时同步威胁情报、GeoIP 地区列表与归属地数据库，并按需重载规则。');
+		o = s.taboption('feeds', form.Flag, 'auto_update', '每日自动更新',
+			'每天定时同步威胁情报与地区 IP 库。');
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.taboption('feeds', form.Value, 'update_hour', '更新小时（0–23）',
-			'在该小时 15 分自动同步。');
-		o.depends('auto_update', '1');
-		o.retain = true;
-		o.datatype = 'range(0,23)';
-		o.default = '4';
+		// GridSection suppresses save errors in the modal. Show the message beside
+		// the affected widget without replacing its input or discarding the draft.
+		function showGeoError(option, sid, result) {
+			var field = option.map.findElement('data-field', option.cbid(sid));
+			if (!field) return;
+			var host = field.querySelector('.cbi-value-field') || field;
+			var error = host.querySelector('[data-gl-geo-error]');
+			if (result === true) {
+				if (error) error.remove();
+				return;
+			}
+			if (!error) {
+				error = E('div', { 'class': 'alert-message error', 'role': 'alert', 'data-gl-geo-error': '1' });
+				host.appendChild(error);
+			}
+			error.textContent = result;
+		}
+
+		// DynamicList validates individual items, including the empty input after
+		// adding an item. Check the whole list on parse (even if unchanged) and write.
+		function guardGeoList(option, required, message) {
+			var parse = option.parse;
+			var write = option.write;
+			option.rmempty = true;
+			option.checkList = function(section_id, value, enabled) {
+				var list = api.toArray(value).filter(function(v) { return String(v == null ? '' : v).trim() !== ''; });
+				if (enabled && !list.length) return message;
+				return this.validate(section_id, list);
+			};
+			option.parse = function(section_id) {
+				var result = this.isActive(section_id)
+					? this.checkList(section_id, this.formvalue(section_id), required(this.section, section_id))
+					: true;
+				showGeoError(this, section_id, result);
+				if (result !== true) return Promise.reject(new Error(result));
+				return parse.call(this, section_id);
+			};
+			option.write = function(section_id, value) {
+				var result = this.checkList(section_id, value, required(this.section, section_id));
+				showGeoError(this, section_id, result);
+				if (result !== true) return Promise.reject(new Error(result));
+				return write.call(this, section_id, value);
+			};
+		}
 
 		// 3) geoip
-		o = s.taboption('geoip', form.ListValue, 'geoip_mode', '地区过滤策略',
-			'按国家/地区过滤 WAN 新建入站连接（IPv4 + IPv6 各自独立校验完整性）。');
+		o = s.taboption('geoip', form.ListValue, 'geoip_mode', '全局过滤策略',
+			'兜底策略，作用于所有未单独配置按端口规则的外网入站连接。');
 		o.value('off', '关闭');
 		o.value('allow', '仅允许指定地区');
 		o.value('block', '拒绝指定地区');
 		o.default = 'off';
 
-		o = s.taboption('geoip', form.DynamicList, 'geoip_countries', '国家/地区代码（ISO-2）',
-			'两位大写 ISO-2 国家/地区代码，例如 CN、HK、US。');
+		o = s.taboption('geoip', form.DynamicList, 'geoip_countries', '国家/地区代码',
+			'填写两位大写代码，例如 CN、HK、US。');
 		o.depends('geoip_mode', 'allow');
 		o.depends('geoip_mode', 'block');
 		o.retain = true;
@@ -702,39 +604,54 @@ return baseclass.extend({
 				var cc = String(list[i] == null ? '' : list[i]).trim();
 				if (!cc) continue;
 				if (!COUNTRY_CODE_RE.test(cc))
-					return '国家代码须为两位大写 ISO-2 英文字母（例如 CN、HK、US）：' + cc;
+					return '代码须为两位大写英文字母（例如 CN、HK、US）：' + cc;
 			}
 			return true;
 		};
 
+		guardGeoList(o, function(section, sid) {
+			var mode = section.formvalue(sid, 'geoip_mode');
+			return mode === 'allow' || mode === 'block';
+		}, '请至少填写一个全局过滤国家/地区代码');
+
 		// 4) antiscan
-		o = s.taboption('antiscan', form.Flag, 'antiscan_enabled', '启用内核防扫描',
-			'同一来源对非豁免 WAN 端口的新建连接超过内核平均速率与允许突发量时，自动临时封禁该来源。');
+		o = s.taboption('antiscan', form.Flag, 'antiscan_enabled', '启用防扫描',
+			'同一外网 IP 短时间内频繁试探非豁免端口时，自动临时封禁。');
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.taboption('antiscan', form.Value, 'antiscan_threshold', '触发速率阈值（新建连接数）',
-			'内核按平均速率（阈值 / 周期）与允许突发量限速（非严格滑动窗口）。');
+		o = s.taboption('antiscan', form.Value, 'antiscan_threshold', '触发次数',
+			'在下方统计周期内的新建连接上限。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(3,1000)';
 		o.default = '15';
 
 		o = s.taboption('antiscan', form.Value, 'antiscan_window', '统计周期（秒）',
-			'与上方阈值共同决定内核平均速率与突发上限（非严格滑动窗口）。');
+			'与触发次数配合控制拦截灵敏度。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(1,300)';
 		o.default = '10';
 
-		o = s.taboption('antiscan', form.Value, 'antiscan_ban_timeout', '动态封禁时长（秒）');
+		o = s.taboption('antiscan', form.Value, 'antiscan_ban_timeout', '封禁时长（秒）',
+			'触发后的临时封禁时间，默认 3600 秒（1 小时）。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(60,604800)';
 		o.default = '3600';
 
-		o = s.taboption('antiscan', form.DynamicList, 'exempt_ports', '手动防扫描豁免端口',
-			'格式为 <tcp|udp|both>/<端口或范围>（支持如 IKEv2 的 udp/500、udp/4500 或 both/51798）。仅跳过防扫描与动态封禁，不跳过威胁情报、黑名单或联动封禁；默认不预填任何端口。');
+		o = s.taboption('antiscan', form.Flag, 'auto_exempt_nginx', '自动豁免反代端口',
+			'开启后，对外开放的反代站点端口会自动跳过防扫描，避免正常访问被误封；威胁情报、黑名单与联动封禁仍生效。');
+		o.depends('antiscan_enabled', '1');
+		o.retain = true;
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('antiscan', form.DynamicList, 'exempt_ports', '手动豁免端口',
+			'格式为 tcp|udp|both/<端口或范围>（如 udp/500、both/51798）。仅跳过防扫描，不影响威胁情报、黑名单与联动封禁。');
+		o.depends('antiscan_enabled', '1');
+		o.retain = true;
 		o.placeholder = 'udp/500';
 		o.validate = function(section_id, value) {
 			var list = api.toArray(value);
@@ -758,9 +675,17 @@ return baseclass.extend({
 			uci.set('guardlab', section_id, 'exempt_ports', clean);
 		};
 
-		// 5) lists
+		// 5) linkage (host for linkage NamedSection)
+		var linkHostOpt = s.taboption('linkage', form.DummyValue, '_linkage_host');
+		linkHostOpt.render = function() {
+			return linkagePaneHost;
+		};
+		linkHostOpt.write = function() {};
+		linkHostOpt.remove = function() {};
+
+		// 6) lists
 		var allowOpt = s.taboption('lists', form.DynamicList, 'allowlist', '永久白名单',
-			'最高优先级：支持 IPv4 / IPv6 单 IP 或 CIDR 网段，命中后无条件放行，优先于威胁情报、地区过滤、防扫描、永久黑名单及联动封禁。');
+			'优先级最高：支持单个 IP 或 CIDR 网段，命中后直接放行，不受任何封禁规则影响。');
 		allowOpt.placeholder = '198.51.100.10 或 2001:db8::/48';
 		allowOpt.validate = function(section_id, value) {
 			var list = api.toArray(value);
@@ -774,7 +699,7 @@ return baseclass.extend({
 		};
 
 		var blockOpt = s.taboption('lists', form.DynamicList, 'blocklist', '永久黑名单',
-			'支持 IPv4 / IPv6 单 IP 或 CIDR 网段，无条件丢弃来自该地址的 WAN 入站连接（若与永久白名单重叠，永久白名单优先）。');
+			'支持单个 IP 或 CIDR 网段，直接拒绝该来源的外网连接（与白名单重叠时以白名单为准）。');
 		blockOpt.placeholder = '203.0.113.0/24';
 		blockOpt.validate = function(section_id, value) {
 			var list = api.toArray(value);
@@ -817,7 +742,7 @@ return baseclass.extend({
 			dom.content(listConflictNode, [
 				E('p', { style: 'margin:0 0 6px 0;' }, [
 					E('strong', {}, '黑白名单规则检查提示（共 ' + warnings.length + ' 项）：'),
-					document.createTextNode('永久白名单具有最高优先级，命中白名单的流量将优先放行。')
+					document.createTextNode('永久白名单优先级最高，命中白名单的流量会优先放行。')
 				]),
 				E('ul', { style: 'margin:0 0 0 18px;padding:0;' }, listItems)
 			]);
@@ -832,12 +757,52 @@ return baseclass.extend({
 			}, 30);
 		}
 
+		var FW_SUBTABS = { basic: 1, feeds: 1, geoip: 1, antiscan: 1, linkage: 1, lists: 1 };
+		var restoringSubTab = false;
+		function getSavedFwSubTab() {
+			try {
+				var t = window.sessionStorage.getItem('guardlab.fw_subtab');
+				return (t && FW_SUBTABS[t]) ? t : '';
+			} catch (e) {
+				return '';
+			}
+		}
+		function setSavedFwSubTab(tab) {
+			if (!tab || !FW_SUBTABS[tab]) return;
+			try {
+				window.sessionStorage.setItem('guardlab.fw_subtab', tab);
+			} catch (e) {}
+		}
+		function restoreFwSubTab(rootNode) {
+			var saved = getSavedFwSubTab();
+			if (!saved || !rootNode) return;
+			var li = rootNode.querySelector('.cbi-tabmenu > li[data-tab="' + saved + '"]');
+			if (!li || !li.classList.contains('cbi-tab-disabled')) return;
+			restoringSubTab = true;
+			try {
+				var link = li.querySelector('a') || li;
+				link.click();
+			} finally {
+				restoringSubTab = false;
+			}
+		}
+
 		function bindMapListeners(rootNode) {
 			if (!rootNode || rootNode.__glFirewallBound) return;
 			rootNode.__glFirewallBound = true;
 			rootNode.addEventListener('input', scheduleListConflictCheck);
 			rootNode.addEventListener('change', scheduleListConflictCheck);
-			rootNode.addEventListener('click', scheduleListConflictCheck);
+			rootNode.addEventListener('click', function(ev) {
+				if (!restoringSubTab && ev && ev.target && ev.target.closest) {
+					var li = ev.target.closest('ul.cbi-tabmenu > li[data-tab]');
+					if (li && rootNode.contains(li)) {
+						var t = li.getAttribute('data-tab') || '';
+						if (t && FW_SUBTABS[t])
+							setSavedFwSubTab(t);
+					}
+				}
+				scheduleListConflictCheck();
+			});
 		}
 
 		var origRender = map.render.bind(map);
@@ -845,6 +810,7 @@ return baseclass.extend({
 			wanOpt.description = formatWanDesc(lastStatus);
 			return origRender().then(function(node) {
 				bindMapListeners(node);
+				restoreFwSubTab(node);
 				refreshListConflicts();
 				return node;
 			});
@@ -854,13 +820,19 @@ return baseclass.extend({
 		map.renderContents = function() {
 			wanOpt.description = formatWanDesc(lastStatus);
 			return origRenderContents().then(function(node) {
+				// form.Map replaces its tab bodies after save and reset.
+				[['geoip', geoipStatusNode], ['geoip', geoRulePaneHost]].forEach(function(pair) {
+					var pane = node.querySelector('div[data-tab="' + pair[0] + '"]');
+					if (pane) pane.appendChild(pair[1]);
+				});
 				bindMapListeners(node);
+				restoreFwSubTab(node);
 				refreshListConflicts();
 				return node;
 			});
 		};
 
-		// --- Linkage NamedSection (guarded by existence check) ---
+		// --- Linkage NamedSection (mounted inside the linkage sub-tab) ---
 		var hasLinkage = uci.sections('guardlab', 'linkage').some(function(sec) {
 			return sec['.name'] === 'linkage';
 		});
@@ -869,51 +841,66 @@ return baseclass.extend({
 		var missingLinkNotice = null;
 		if (hasLinkage) {
 			linkMap = new form.Map('guardlab');
-			var ls = linkMap.section(form.NamedSection, 'linkage', 'linkage', '联动封禁',
-				'接收 Nginx 安全事件，对命中敏感探测路径或异常状态码突发的来源执行封禁；修改后点击底部“保存并应用”生效。');
+			var ls = linkMap.section(form.NamedSection, 'linkage', 'linkage', null);
 			ls.addremove = false;
 			ls.anonymous = false;
 
 			o = ls.option(form.ListValue, 'mode', '联动模式',
-				'关闭：不处理联动事件；仅观察：仅记录命中不执行封禁；主动封禁：命中后写入联动封禁集合（防火墙停用或 WAN 未确认时自动降级为仅观察）。');
+				'结合反代访问日志自动识别恶意请求。仅观察只记录不封禁；主动封禁会在命中后自动拉黑。');
 			o.value('off', '关闭');
 			o.value('monitor', '仅观察');
 			o.value('active', '主动封禁');
 			o.default = 'active';
 
-			o = ls.option(form.Flag, 'probe_enabled', '启用敏感探测封禁',
-				'命中 /.env、/.git、/wp-login.php 或下方额外探测路径时计入统计。');
+			o = ls.option(form.Flag, 'probe_enabled', '敏感路径探测封禁',
+				'访问 /.env、/.git、/wp-login.php 等敏感路径达到次数后触发封禁。');
 			o.depends('mode', 'monitor');
 			o.depends('mode', 'active');
 			o.retain = true;
 			o.default = '1';
 			o.rmempty = false;
 
-			o = ls.option(form.Value, 'probe_threshold', '探测触发阈值（次）');
-			o.depends({ mode: 'monitor', probe_enabled: '1' });
-			o.depends({ mode: 'active', probe_enabled: '1' });
+			o = ls.option(form.Flag, 'burst_enabled', '高频异常请求封禁',
+				'同一 IP 短时间内频繁触发下方 HTTP 错误状态码时自动封禁。');
+			o.depends('mode', 'monitor');
+			o.depends('mode', 'active');
+			o.retain = true;
+			o.default = '1';
+			o.rmempty = false;
+
+			o = ls.option(form.Flag, '_show_advanced', '显示高级参数',
+				'展开调整触发次数、统计窗口、封禁时长、额外敏感路径与状态码。');
+			o.depends('mode', 'monitor');
+			o.depends('mode', 'active');
+			o.cfgvalue = function() { return '0'; };
+			o.write = function() {};
+			o.remove = function() {};
+
+			o = ls.option(form.Value, 'probe_threshold', '探测触发次数');
+			o.depends({ mode: 'monitor', probe_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', probe_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(1,20)';
 			o.default = '2';
 
 			o = ls.option(form.Value, 'probe_window', '探测统计窗口（秒）');
-			o.depends({ mode: 'monitor', probe_enabled: '1' });
-			o.depends({ mode: 'active', probe_enabled: '1' });
+			o.depends({ mode: 'monitor', probe_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', probe_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(10,600)';
 			o.default = '60';
 
 			o = ls.option(form.Value, 'probe_ban_timeout', '探测封禁时长（秒）');
-			o.depends({ mode: 'monitor', probe_enabled: '1' });
-			o.depends({ mode: 'active', probe_enabled: '1' });
+			o.depends({ mode: 'monitor', probe_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', probe_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(60,604800)';
 			o.default = '3600';
 
-			o = ls.option(form.DynamicList, 'extra_probe_paths', '额外敏感探测路径',
-				'必须以 / 开头，不可包含 ..、//、空格或查询参数（例如 /backup.zip、/secret/）。');
-			o.depends({ mode: 'monitor', probe_enabled: '1' });
-			o.depends({ mode: 'active', probe_enabled: '1' });
+			o = ls.option(form.DynamicList, 'extra_probe_paths', '额外敏感路径',
+				'以 / 开头，例如 /backup.zip、/secret/。');
+			o.depends({ mode: 'monitor', probe_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', probe_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.placeholder = '/backup.zip';
 			o.validate = function(section_id, value) {
@@ -923,22 +910,14 @@ return baseclass.extend({
 					if (!p) continue;
 					if (p.length > 128 || p.indexOf('..') !== -1 || p.indexOf('//') !== -1 ||
 						/[\s?#\x00-\x1f\x7f]/.test(p) || !PROBE_PATH_RE.test(p))
-						return '探测路径格式无效（须以 / 开头，不含 ..、//、空格或查询参数）：' + p;
+						return '路径格式无效（须以 / 开头，不含 ..、//、空格或查询参数）：' + p;
 				}
 				return true;
 			};
 
-			o = ls.option(form.Flag, 'burst_enabled', '启用异常状态突发封禁',
-				'同一来源在窗口内累计命中指定 HTTP 状态码超过阈值时触发联动处理。');
-			o.depends('mode', 'monitor');
-			o.depends('mode', 'active');
-			o.retain = true;
-			o.default = '1';
-			o.rmempty = false;
-
-			o = ls.option(form.MultiValue, 'burst_statuses', '触发状态码');
-			o.depends({ mode: 'monitor', burst_enabled: '1' });
-			o.depends({ mode: 'active', burst_enabled: '1' });
+			o = ls.option(form.MultiValue, 'burst_statuses', '异常统计状态码');
+			o.depends({ mode: 'monitor', burst_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', burst_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.rmempty = false;
 			o.widget = 'checkbox';
@@ -972,34 +951,205 @@ return baseclass.extend({
 					? value
 					: (typeof value === 'string' && value.trim() !== '' ? value.trim().split(/\s+/) : []);
 				if (!list.length)
-					return '启用异常状态突发封禁时至少需选择一个状态码。';
+					return '启用高频异常请求封禁时至少需选择一个状态码。';
 				return true;
 			};
 
-			o = ls.option(form.Value, 'burst_threshold', '突发触发阈值（次）');
-			o.depends({ mode: 'monitor', burst_enabled: '1' });
-			o.depends({ mode: 'active', burst_enabled: '1' });
+			o = ls.option(form.Value, 'burst_threshold', '异常触发次数');
+			o.depends({ mode: 'monitor', burst_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', burst_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(5,1000)';
 			o.default = '20';
 
-			o = ls.option(form.Value, 'burst_window', '突发统计窗口（秒）');
-			o.depends({ mode: 'monitor', burst_enabled: '1' });
-			o.depends({ mode: 'active', burst_enabled: '1' });
+			o = ls.option(form.Value, 'burst_window', '异常统计窗口（秒）');
+			o.depends({ mode: 'monitor', burst_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', burst_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(10,600)';
 			o.default = '60';
 
-			o = ls.option(form.Value, 'burst_ban_timeout', '突发封禁时长（秒）');
-			o.depends({ mode: 'monitor', burst_enabled: '1' });
-			o.depends({ mode: 'active', burst_enabled: '1' });
+			o = ls.option(form.Value, 'burst_ban_timeout', '异常封禁时长（秒）');
+			o.depends({ mode: 'monitor', burst_enabled: '1', _show_advanced: '1' });
+			o.depends({ mode: 'active', burst_enabled: '1', _show_advanced: '1' });
 			o.retain = true;
 			o.datatype = 'range(60,604800)';
 			o.default = '3600';
+
+			var origLinkRenderContents = linkMap.renderContents.bind(linkMap);
+			linkMap.renderContents = function() {
+				return origLinkRenderContents().then(function(node) {
+					return stripNestedLinkageStyle(node);
+				});
+			};
 		} else {
 			missingLinkNotice = E('div', { 'class': 'alert-message warning' }, [
-				E('p', {}, '当前配置缺少 linkage 联动配置段（可能来自未迁移的旧版配置）。请重新初始化 GuardLab V2 配置后再调整联动封禁策略。')
+				E('p', { style: 'margin:0;' }, '当前配置缺少 linkage 联动配置段，请重新初始化配置后再调整联动封禁。')
 			]);
+		}
+
+		// --- Per-Port GeoIP Rules GridSection (mounted inside the geoip sub-tab) ---
+		function randomGeoRuleId() {
+			var existing = {};
+			uci.sections('guardlab', 'geo_rule').forEach(function(sec) {
+				existing[sec['.name']] = true;
+			});
+			for (var attempt = 0; attempt < 32; attempt++) {
+				var hex = Math.floor(Math.random() * 0x100000000).toString(16);
+				while (hex.length < 8) hex = '0' + hex;
+				var id = 'geo_' + hex;
+				if (!existing[id]) return id;
+			}
+			return 'geo_' + Date.now().toString(16).slice(-8);
+		}
+
+		var geoRuleMap = new form.Map('guardlab');
+		var gr = geoRuleMap.section(form.GridSection, 'geo_rule', '按端口地区规则',
+			'命中以下端口时优先按对应地区规则放行或拒绝，不再受上方全局策略影响；新增国家代码后请在“概览”点一次同步情报。');
+		gr.addremove = true;
+		gr.anonymous = true;
+		gr.sortable = true;
+		gr.addbtntitle = '新增规则';
+		gr.modaltitle = function(sid) {
+			var n = String(uci.get('guardlab', sid, 'name') || '').trim();
+			return n ? ('编辑地区规则：' + n) : '新增地区规则';
+		};
+		gr.handleAdd = function() {
+			var sid = randomGeoRuleId();
+			uci.add('guardlab', 'geo_rule', sid);
+			this.map.addedSection = sid;
+			uci.set('guardlab', sid, 'enabled', '1');
+			uci.set('guardlab', sid, 'mode', 'allow');
+			return this.renderMoreOptionsModal(sid);
+		};
+
+		function geoRuleEnabled(section, sid) {
+			// The inline switch is not cloned into the edit modal.
+			return uci.get('guardlab', sid, 'enabled') !== '0';
+		}
+
+		o = gr.option(form.Flag, 'enabled', '启用');
+		o.modalonly = false;
+		o.editable = true;
+		o.default = '1';
+		o.rmempty = false;
+		// The inline enable switch bypasses the modal's DynamicList validation.
+		var writeEnabled = o.write;
+		o.write = function(section_id, value) {
+			var result = true;
+			if (value === '1') {
+				var ports = rulePorts.checkList(section_id, uci.get('guardlab', section_id, 'ports'), true);
+				var countries = ruleCountries.checkList(section_id, uci.get('guardlab', section_id, 'countries'), true);
+				result = ports !== true ? ports : countries;
+			}
+			showGeoError(this, section_id, result);
+			if (result !== true) return Promise.reject(new Error(result));
+			return writeEnabled.call(this, section_id, value);
+		};
+
+		o = gr.option(form.Value, 'name', '业务名称');
+		o.placeholder = '例如 IKEv2、RustFs';
+		o.rmempty = true;
+
+		o = gr.option(form.DynamicList, 'ports', '端口');
+		var rulePorts = o;
+		o.placeholder = 'udp/500（tcp|udp|both/端口）';
+		o.textvalue = function(section_id) {
+			var list = api.toArray(uci.get('guardlab', section_id, 'ports'));
+			return list.length ? list.join(', ') : '—';
+		};
+		o.validate = function(section_id, value) {
+			var list = api.toArray(value);
+			for (var i = 0; i < list.length; i++) {
+				var item = String(list[i] == null ? '' : list[i]).trim().toLowerCase();
+				if (!item) continue;
+				var m = EXEMPT_PORT_RE.exec(item);
+				if (!m)
+					return '端口格式无效：' + list[i] + '（应为 tcp|udp|both/<端口或范围>，如 udp/500）';
+				var p1 = Number(m[2]);
+				var p2 = m[3] != null ? Number(m[3]) : p1;
+				if (p1 < 1 || p1 > 65535 || p2 < 1 || p2 > 65535 || p1 > p2)
+					return '端口范围无效（须在 1–65535 且起始不大于结束）：' + list[i];
+			}
+			return true;
+		};
+		o.write = function(section_id, formvalue) {
+			var clean = api.toArray(formvalue)
+				.map(function(v) { return String(v == null ? '' : v).trim().toLowerCase(); })
+				.filter(Boolean);
+			uci.set('guardlab', section_id, 'ports', clean);
+		};
+		guardGeoList(o, geoRuleEnabled, '请至少填写一个端口');
+
+		o = gr.option(form.ListValue, 'mode', '策略');
+		o.value('allow', '仅允许');
+		o.value('block', '拒绝');
+		o.default = 'allow';
+		o.textvalue = function(section_id) {
+			return uci.get('guardlab', section_id, 'mode') === 'block' ? '拒绝' : '仅允许';
+		};
+
+		o = gr.option(form.DynamicList, 'countries', '国家/地区代码');
+		var ruleCountries = o;
+		o.placeholder = 'CN（两位大写代码，如 CN、HK）';
+		o.textvalue = function(section_id) {
+			var list = api.toArray(uci.get('guardlab', section_id, 'countries'))
+				.map(function(c) { return String(c || '').trim().toUpperCase(); })
+				.filter(Boolean);
+			return list.length ? list.join(', ') : '—';
+		};
+		o.cfgvalue = function(section_id) {
+			return api.toArray(uci.get('guardlab', section_id, 'countries'))
+				.map(function(c) { return String(c || '').trim().toUpperCase(); })
+				.filter(Boolean);
+		};
+		o.write = function(section_id, formvalue) {
+			var seen = {};
+			var clean = [];
+			api.toArray(formvalue).forEach(function(c) {
+				var cc = String(c == null ? '' : c).trim().toUpperCase();
+				if (cc && !seen[cc]) {
+					seen[cc] = true;
+					clean.push(cc);
+				}
+			});
+			uci.set('guardlab', section_id, 'countries', clean);
+		};
+		o.validate = function(section_id, value) {
+			var list = api.toArray(value);
+			for (var i = 0; i < list.length; i++) {
+				var cc = String(list[i] == null ? '' : list[i]).trim().toUpperCase();
+				if (!cc) continue;
+				if (!COUNTRY_CODE_RE.test(cc))
+					return '代码须为两位大写英文字母（例如 CN、HK、US）：' + list[i];
+			}
+			return true;
+		};
+
+		guardGeoList(o, geoRuleEnabled, '请至少填写一个国家/地区代码');
+
+		var origGeoRuleRenderContents = geoRuleMap.renderContents.bind(geoRuleMap);
+		geoRuleMap.renderContents = function() {
+			return origGeoRuleRenderContents().then(function(node) {
+				return stripNestedLinkageStyle(node);
+			});
+		};
+
+		function mountGeoRules(renderedGeoRuleMap) {
+			if (renderedGeoRuleMap) {
+				dom.content(geoRulePaneHost, [ stripNestedLinkageStyle(renderedGeoRuleMap) ]);
+			}
+		}
+
+		function mountLinkage(renderedLinkMap) {
+			if (renderedLinkMap) {
+				dom.content(linkagePaneHost, [
+					linkageBannerNode,
+					stripNestedLinkageStyle(renderedLinkMap)
+				]);
+			} else if (missingLinkNotice) {
+				dom.content(linkagePaneHost, [ missingLinkNotice ]);
+			}
 		}
 
 		function updateStatus(st) {
@@ -1008,19 +1158,15 @@ return baseclass.extend({
 				var wanSpan = map.root.querySelector('[data-gl-wan-live]');
 				if (wanSpan) {
 					var wanList = getWanIfacesFromStatus(lastStatus);
-					wanSpan.textContent = wanList.length ? wanList.join(', ') : '未检测到活跃 WAN 接口';
+					wanSpan.textContent = wanList.length ? wanList.join(', ') : '未检测到活跃外网接口';
 				}
 			}
 			renderGeoipStatus(lastStatus, lastFeeds);
-			renderAutoExemptPorts(lastStatus);
 			renderLinkageBanner(lastStatus);
-			if (!lastFeeds)
-				renderFeedsTable(null);
 		}
 
 		function updateFeeds(feedsResp) {
 			lastFeeds = feedsResp || null;
-			renderFeedsTable(lastFeeds);
 			renderGeoipStatus(lastStatus, lastFeeds);
 		}
 
@@ -1030,13 +1176,14 @@ return baseclass.extend({
 
 		return {
 			map: map,
+			geoRuleMap: geoRuleMap,
 			linkMap: linkMap,
 			missingLinkNotice: missingLinkNotice,
-			feedsStatusNode: feedsStatusNode,
 			geoipStatusNode: geoipStatusNode,
-			autoExemptPortsNode: autoExemptPortsNode,
 			listConflictNode: listConflictNode,
 			linkageBannerNode: linkageBannerNode,
+			mountGeoRules: mountGeoRules,
+			mountLinkage: mountLinkage,
 			updateStatus: updateStatus,
 			updateFeeds: updateFeeds,
 			setBusy: setBusy

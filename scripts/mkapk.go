@@ -26,6 +26,23 @@ var execPaths = map[string]bool{
 	"usr/bin/guardlab-ctl":              true,
 }
 
+// Keep the generated job pattern aligned with managedCronLine in guardlab-ctl.
+// sed succeeds with empty output when the last managed line is removed.
+const removeCronJob = `(
+	cron=/etc/crontabs/root
+	[ ! -L "$cron" ] || exit 1
+	[ -e "$cron" ] || exit 0
+	[ -f "$cron" ] || exit 1
+	job='^(0|15) ([0-9]|1[0-9]|2[0-3]) [*] [*] [*] /usr/bin/guardlab-ctl sync >/dev/null 2>&1 # guardlab-auto-update'"$(printf '\r')"'?$'
+	grep -Eq "$job" "$cron" || { [ "$?" -eq 1 ] && exit 0; exit 1; }
+	tmp=$(mktemp "${cron%/*}/.guardlab-cron.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	cp -p "$cron" "$tmp" &&
+		sed -E -i "\%$job%d" "$tmp" &&
+		mv -f "$tmp" "$cron" || exit 1
+	/etc/init.d/cron reload >/dev/null 2>&1 || echo 'WARNING: cron reload failed during GuardLab uninstall' >&2
+) || echo 'WARNING: could not remove GuardLab cron job' >&2`
+
 func main() {
 	var (
 		stageDir = flag.String("stage", "", "staged rootfs directory")
@@ -108,10 +125,7 @@ func main() {
 		"\t/etc/init.d/guardlab stop >/dev/null 2>&1 || true",
 		"\t/etc/init.d/guardlab disable >/dev/null 2>&1 || true",
 		"fi",
-		"if [ -f /etc/crontabs/root ] && grep -qF '# guardlab-auto-update' /etc/crontabs/root 2>/dev/null; then",
-		"\tgrep -vF '# guardlab-auto-update' /etc/crontabs/root > /tmp/guardlab.cron.rm.$$ 2>/dev/null || : > /tmp/guardlab.cron.rm.$$",
-		"\tmv -f /tmp/guardlab.cron.rm.$$ /etc/crontabs/root && /etc/init.d/cron reload >/dev/null 2>&1 || true",
-		"fi",
+		removeCronJob,
 		"_gl_nginx_removed=0",
 		"if [ -f /etc/nginx/conf.d/guardlab.conf ]; then",
 		"\t_gl_hdr=\"\"",

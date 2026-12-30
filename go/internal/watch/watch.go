@@ -121,10 +121,13 @@ type Options struct {
 	UCIPath       string
 	NginxSockPath string
 	WatchSockPath string
-	BanFunc       func(ip string, timeoutSec int) error
-	LoadState     func() (fwActive bool, wanIPs []netip.Addr, wanVerified bool)
-	LoadWanIPs    func() []netip.Addr
-	Now           func() time.Time
+	// AcquireBanLock serializes final validation and BanFunc with firewall
+	// mutations (including unban). It must return an unlock function.
+	AcquireBanLock func() func()
+	BanFunc        func(ip string, timeoutSec int) error
+	LoadState      func() (fwActive bool, wanIPs []netip.Addr, wanVerified bool)
+	LoadWanIPs     func() []netip.Addr
+	Now            func() time.Time
 }
 
 type flexPort int
@@ -317,7 +320,7 @@ type ipState struct {
 	activeProbeHits []time.Time
 	activeBurstHits []time.Time
 	activeBanUntil  int64
-	activeGen       uint64
+	activeIntent    *banIntent
 
 	monitorProbeHits     []time.Time
 	monitorBurstHits     []time.Time
@@ -325,20 +328,22 @@ type ipState struct {
 }
 
 type banIntent struct {
-	ip         string
-	site       string
-	host       string
-	port       int
-	status     int
-	method     string
-	uriCat     string
-	probe      int
-	limit      string
-	reason     string
-	eventTime  string
-	timeoutSec int
-	expiresAt  int64
-	gen        uint64
+	event     SecEvent
+	expiresAt int64
+	rule      banRule
+}
+
+// A threshold reached under a different rule cannot be replayed after reload.
+type banRule struct {
+	threshold, window, timeout int
+}
+
+func (s *RuntimeSnapshot) banRule(ev SecEvent, allowProbe bool) (banRule, bool) {
+	l := s.cfg.Linkage
+	if strings.HasPrefix(ev.Reason, "burst:") {
+		return banRule{l.BurstThreshold, l.BurstWindow, l.BurstBanSec}, l.BurstEnabled && s.burstStatuses[ev.Status]
+	}
+	return banRule{l.ProbeThreshold, l.ProbeWindow, l.ProbeBanSec}, allowProbe && l.ProbeEnabled
 }
 
 // Engine tracks separate monitor/active sliding windows and executes active bans asynchronously.
@@ -509,6 +514,9 @@ func buildSnapshot(cfg config.Config, wanIPs []netip.Addr, wanVerified bool, fwA
 			continue
 		}
 		siteModes[id] = normalizeSiteMode(s.LinkageMode)
+		if !s.Enabled {
+			siteModes[id] = "off"
+		}
 		siteProbes[id] = s.ProbeBlock
 	}
 
@@ -878,22 +886,9 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 	}
 	expiresAt := nowUnix + int64(timeoutSec)
 
-	// Deduplicate if an intent for this normalized IP is already queued.
-	if qElem, queued := e.banQueueIdx[ev.IP]; queued {
-		existing := qElem.Value.(*banIntent)
-		if timeoutSec > existing.timeoutSec {
-			existing.timeoutSec = timeoutSec
-		}
-		if expiresAt > existing.expiresAt {
-			existing.expiresAt = expiresAt
-		}
-		st.activeBanUntil = existing.expiresAt
-		st.activeProbeHits = nil
-		st.activeBurstHits = nil
-		e.mu.Unlock()
-		return false, reason
-	}
-
+	// The cooldown check above excludes a live intent for this tracker.
+	// Replace any expired or evicted tracker's queued event, including its policy.
+	e.removeBanQueueLocked(ev.IP)
 	if e.banQueue.Len() >= BanQueueCap {
 		e.droppedQueue++
 		ev.Action = "queue_full"
@@ -903,23 +898,10 @@ func (e *Engine) ProcessEvent(ev SecEvent) (banned bool, reason string) {
 		return false, ""
 	}
 
-	st.activeGen++
-	intent := &banIntent{
-		ip:         ev.IP,
-		site:       ev.Site,
-		host:       ev.Host,
-		port:       ev.Port,
-		status:     ev.Status,
-		method:     ev.Method,
-		uriCat:     ev.URICat,
-		probe:      ev.Probe,
-		limit:      ev.Limit,
-		reason:     reason,
-		eventTime:  ev.Time,
-		timeoutSec: timeoutSec,
-		expiresAt:  expiresAt,
-		gen:        st.activeGen,
-	}
+	ev.Reason = reason
+	rule, _ := snap.banRule(ev, allowProbe)
+	intent := &banIntent{event: ev, expiresAt: expiresAt, rule: rule}
+	st.activeIntent = intent
 	st.activeBanUntil = expiresAt
 	st.activeProbeHits = nil
 	st.activeBurstHits = nil
@@ -945,59 +927,16 @@ func (e *Engine) executeOneBan() bool {
 	}
 	e.banQueue.Remove(front)
 	intent := front.Value.(*banIntent)
-	delete(e.banQueueIdx, intent.ip)
-
-	elem, exists := e.trackers[intent.ip]
-	if !exists {
-		e.notifyBanDoneLocked()
-		e.mu.Unlock()
-		return true
-	}
-	st := elem.Value.(*ipState)
-	if st.activeGen != intent.gen {
-		e.notifyBanDoneLocked()
-		e.mu.Unlock()
-		return true
-	}
-
-	snap := e.snap
-	addr, ok := parseNormalizedIP(intent.ip)
-	if !ok {
-		st.activeBanUntil = 0
-		e.notifyBanDoneLocked()
-		e.mu.Unlock()
-		return true
-	}
-
-	eventMode, _, _, _ := resolveEventPolicy(intent.site, snap)
-	if isExemptWithSnap(addr, snap) || eventMode != "active" {
-		st.activeBanUntil = 0
-		e.events.push(SecEvent{
-			Time:   intent.eventTime,
-			IP:     intent.ip,
-			Site:   intent.site,
-			Host:   intent.host,
-			Port:   intent.port,
-			Status: intent.status,
-			Method: intent.method,
-			URICat: intent.uriCat,
-			Probe:  intent.probe,
-			Limit:  intent.limit,
-			Action: "ban_skipped",
-			Reason: intent.reason,
-		})
-		e.notifyBanDoneLocked()
-		e.mu.Unlock()
-		return true
-	}
-
-	banFn := e.opts.BanFunc
+	ev := intent.event
+	delete(e.banQueueIdx, ev.IP)
 	e.banInFlight++
 	e.mu.Unlock()
 
-	var err error
-	if banFn != nil {
-		err = banFn(intent.ip, intent.timeoutSec)
+	// unban holds the firewall lock while asking us to ClearBan over IPC.
+	// Never hold e.mu while waiting for that lock or performing firewall I/O.
+	if acquire := e.opts.AcquireBanLock; acquire != nil {
+		unlock := acquire()
+		defer unlock()
 	}
 
 	e.mu.Lock()
@@ -1007,58 +946,50 @@ func (e *Engine) executeOneBan() bool {
 		e.mu.Unlock()
 	}()
 
-	ev := SecEvent{
-		Time:   intent.eventTime,
-		IP:     intent.ip,
-		Site:   intent.site,
-		Host:   intent.host,
-		Port:   intent.port,
-		Status: intent.status,
-		Method: intent.method,
-		URICat: intent.uriCat,
-		Probe:  intent.probe,
-		Limit:  intent.limit,
-		Reason: intent.reason,
-	}
-
-	curElem, curExists := e.trackers[intent.ip]
-	if !curExists || curElem.Value.(*ipState).activeGen != intent.gen {
+	elem := e.trackers[ev.IP]
+	if elem == nil || elem.Value.(*ipState).activeIntent != intent {
 		ev.Action = "ban_cleared"
 		e.events.push(ev)
 		return true
 	}
-	cur := curElem.Value.(*ipState)
-
-	if err != nil {
-		cur.activeBanUntil = 0
-		e.banErrors++
-		ev.Action = "ban_error"
-		e.bans.push(BanRecord{
-			IP:        intent.ip,
-			Site:      intent.site,
-			Host:      intent.host,
-			Port:      intent.port,
-			Reason:    intent.reason,
-			Time:      intent.eventTime,
-			ExpiresAt: 0,
-			Outcome:   "failed",
-		})
+	st := elem.Value.(*ipState)
+	addr, ok := parseNormalizedIP(ev.IP)
+	mode, allowProbe, _, _ := resolveEventPolicy(ev.Site, e.snap)
+	rule, enabled := e.snap.banRule(ev, allowProbe)
+	remaining := intent.expiresAt - e.now().Unix()
+	if !ok || mode != "active" || !enabled || rule != intent.rule || isExemptWithSnap(addr, e.snap) ||
+		remaining <= 0 || e.opts.BanFunc == nil {
+		st.activeIntent = nil
+		st.activeBanUntil = 0
+		ev.Action = "ban_skipped"
 		e.events.push(ev)
 		return true
 	}
 
-	e.triggered++
-	ev.Action = "ban"
-	e.bans.push(BanRecord{
-		IP:        intent.ip,
-		Site:      intent.site,
-		Host:      intent.host,
-		Port:      intent.port,
-		Reason:    intent.reason,
-		Time:      intent.eventTime,
-		ExpiresAt: intent.expiresAt,
-		Outcome:   "banned",
-	})
+	e.mu.Unlock()
+	err := e.opts.BanFunc(ev.IP, int(remaining))
+	e.mu.Lock()
+	if e.trackers[ev.IP] != elem || st.activeIntent != intent {
+		ev.Action = "ban_cleared"
+		e.events.push(ev)
+		return true
+	}
+	st.activeIntent = nil
+	record := BanRecord{
+		IP: ev.IP, Site: ev.Site, Host: ev.Host, Port: ev.Port, Reason: ev.Reason, Time: ev.Time,
+	}
+	if err != nil {
+		st.activeBanUntil = 0
+		e.banErrors++
+		ev.Action = "ban_error"
+		record.Outcome = "failed"
+	} else {
+		e.triggered++
+		ev.Action = "ban"
+		record.Outcome = "banned"
+		record.ExpiresAt = intent.expiresAt
+	}
+	e.bans.push(record)
 	e.events.push(ev)
 	return true
 }
@@ -1106,7 +1037,7 @@ func (e *Engine) serveBanWorker(ctx context.Context) {
 	}
 }
 
-// ClearBan bumps activeGen, clears active cooldown and hit windows, cancels any pending queued
+// ClearBan invalidates in-flight intents, clears active cooldown and hit windows, cancels any pending queued
 // ban intent for ip, and records an "unbanned" BanRecord when ip was previously tracked or queued.
 func (e *Engine) ClearBan(ip string) {
 	addr, ok := parseNormalizedIP(strings.TrimSpace(ip))
@@ -1123,7 +1054,7 @@ func (e *Engine) ClearBan(ip string) {
 		if st.activeBanUntil > 0 || len(st.activeProbeHits) > 0 || len(st.activeBurstHits) > 0 {
 			hadActiveState = true
 		}
-		st.activeGen++
+		st.activeIntent = nil
 		st.activeBanUntil = 0
 		st.activeProbeHits = nil
 		st.activeBurstHits = nil

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -620,6 +621,65 @@ func TestRenderAccessScopeThreeStates(t *testing.T) {
 	})
 }
 
+func TestForceHTTPSRedirect(t *testing.T) {
+	cfg := validBaseConfig()
+	site := validBaseSite("redirect")
+	site.Domains = []string{"nas.example.test", "files.example.test", "*.home.example.test"}
+	site.SNIFallback = false
+	site.ForceHTTPS = true
+	render := func() string {
+		t.Helper()
+		cfg.Sites = []config.SiteConfig{site}
+		res, err := ValidateAndRender(cfg, validBaseLuci(), "", noopValidateCert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Conf
+	}
+	conf := render()
+	for _, want := range []string{
+		"error_page 497 = @gl_https;",
+		"location @gl_https {\n        if ($request_uri !~ ^/) { return 444; }",
+		"        return 444;\n    }",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("missing %q", want)
+		}
+	}
+	rules := regexp.MustCompile(`if \(\$http_host ~\* "([^"]+)"\) \{\s+return 307 https://\$1:8443\$request_uri;`).FindAllStringSubmatch(conf, -1)
+	if len(rules) != len(site.Domains) || strings.Count(conf, "return 307 ") != len(rules) {
+		t.Fatalf("expected one guarded redirect per domain:\n%s", conf)
+	}
+	for host, want := range map[string]string{
+		"nas.example.test:9999":      "nas.example.test",
+		"FILES.example.test.":        "FILES.example.test",
+		"a.b.home.example.test:8443": "a.b.home.example.test",
+		"home.example.test":          "", "nas.example.test.other": "", "nasXexample.test": "",
+		"bad@x.home.example.test": "", "-bad.home.example.test": "", "nas.example.test:99@other": "",
+		"": "", "unknown.example.test": "",
+	} {
+		got := ""
+		for _, rule := range rules {
+			if m := regexp.MustCompile("(?i)" + rule[1]).FindStringSubmatch(host); m != nil {
+				got = m[1]
+				break
+			}
+		}
+		if got != want {
+			t.Errorf("redirect host for %q = %q, want %q", host, got, want)
+		}
+	}
+	site.ListenPort = 443
+	site.SNIFallback = true
+	if !strings.Contains(render(), "return 307 https://$1$request_uri;") {
+		t.Error("expected default HTTPS port to be omitted")
+	}
+	site.ForceHTTPS = false
+	if strings.Contains(render(), "@gl_https") {
+		t.Error("redirect present with force_https disabled")
+	}
+}
+
 func TestSingleFileContractIsolationAndHeaders(t *testing.T) {
 	t.Run("zero_enabled_sites_placeholder", func(t *testing.T) {
 		cfg := validBaseConfig()
@@ -764,9 +824,12 @@ func TestSingleFileContractIsolationAndHeaders(t *testing.T) {
 			t.Errorf("missing per-site limit_conn_zone entries in http scope:\n%s", httpScope)
 		}
 
-		// Privacy & scope exclusions across the entire file.
+		// Only the path check and the redirect may read the raw request URI.
+		allowedURI := regexp.MustCompile(`(?m)^ +(if \(\$request_uri !~ \^/\) \{ return 444; \}|return 307 https://\$1(:[0-9]+)?\$request_uri;)$`)
+		if strings.Contains(httpScope, "$request_uri") || strings.Contains(allowedURI.ReplaceAllString(res.Conf, ""), "$request_uri") {
+			t.Error("raw request URI outside the redirect or in HTTP scope (including logs)")
+		}
 		for _, forbidden := range []string{
-			"$request_uri",
 			"$args",
 			"$http_authorization",
 			"$http_cookie",

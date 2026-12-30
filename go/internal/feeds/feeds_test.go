@@ -132,6 +132,28 @@ func TestGeoIPAllowRequiresEveryCountryPerFamily(t *testing.T) {
 	}
 }
 
+func TestDROPv6RejectsIPv4DuringValidationAndMerge(t *testing.T) {
+	const id = "feed_spamhaus_dropv6"
+	const v4 = "198.51.100.0/24\n"
+	const v6 = "2001:db8::/32\n"
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{v4, 0}, {v4 + v6, 1}} {
+		if n4, n6 := sourceCounts(id, []byte(tc.body)); n4 != 0 || n6 != tc.want {
+			t.Fatalf("DROPv6 validation counts = %d/%d, want 0/%d", n4, n6, tc.want)
+		}
+		if err := WriteAtomic(CacheFile(dir, id), []byte(tc.body)); err != nil {
+			t.Fatal(err)
+		}
+		a4, a6 := LoadMergedFeeds(dir, []string{"spamhaus_dropv6"}, nil)
+		if len(a4) != 0 || len(a6) != tc.want {
+			t.Fatalf("unexpected DROPv6 firewall inputs %v, %v", a4, a6)
+		}
+	}
+}
+
 func TestGeoWrongFamilyKeepsCache(t *testing.T) {
 	const v4 = "198.51.100.0/24\n"
 	const v6 = "2001:db8::/32\n"

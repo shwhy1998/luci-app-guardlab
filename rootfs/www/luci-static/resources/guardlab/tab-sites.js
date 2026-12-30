@@ -32,6 +32,7 @@ var FALLBACK_DEFAULTS = {
 	access_scope: 'lan_only',
 	listen_port: 0,
 	tls: true,
+	force_https: true,
 	websocket: true,
 	hsts: false,
 	max_body_size: '64m',
@@ -198,39 +199,7 @@ function generateUniqueSiteId() {
 	return 'site_' + Date.now().toString(16).slice(-8);
 }
 
-function copyTextFallback(text) {
-	var ta = document.createElement('textarea');
-	ta.value = text;
-	ta.setAttribute('readonly', '');
-	ta.style.position = 'fixed';
-	ta.style.top = '-9999px';
-	ta.style.left = '-9999px';
-	ta.style.opacity = '0';
-	document.body.appendChild(ta);
-	ta.focus();
-	ta.select();
-	if (typeof ta.setSelectionRange === 'function')
-		ta.setSelectionRange(0, text.length);
-	var ok = false;
-	try {
-		ok = document.execCommand('copy');
-	} catch (e) {
-		ok = false;
-	}
-	document.body.removeChild(ta);
-	return ok;
-}
 
-function copyToClipboard(text) {
-	if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-		return navigator.clipboard.writeText(text).then(function() {
-			return true;
-		}, function() {
-			return copyTextFallback(text);
-		});
-	}
-	return Promise.resolve(copyTextFallback(text));
-}
 
 function findCbiValueRow(node) {
 	var cur = node;
@@ -308,6 +277,7 @@ return baseclass.extend({
 				access_scope: scope,
 				listen_port: '',
 				tls: boolToUci(d.tls != null ? d.tls : FALLBACK_DEFAULTS.tls),
+				force_https: boolToUci(d.force_https != null ? d.force_https : FALLBACK_DEFAULTS.force_https),
 				websocket: boolToUci(d.websocket != null ? d.websocket : FALLBACK_DEFAULTS.websocket),
 				hsts: boolToUci(d.hsts != null ? d.hsts : FALLBACK_DEFAULTS.hsts),
 				max_body_size: String(d.max_body_size || FALLBACK_DEFAULTS.max_body_size),
@@ -333,45 +303,7 @@ return baseclass.extend({
 			return sec.enabled === '1' ? base : (base + '（已停用）');
 		}
 
-		function findSharedListenerGroups() {
-			var byPort = {};
-			uci.sections('guardlab', 'site', function(sec) {
-				if (!sec || sec.enabled !== '1')
-					return;
-				var p = api.parsePort(sec.listen_port);
-				if (isNaN(p))
-					return;
-				var key = String(p);
-				if (!byPort[key])
-					byPort[key] = [];
-				byPort[key].push(sec);
-			});
 
-			var shared = [];
-			Object.keys(byPort).sort(function(a, b) {
-				return Number(a) - Number(b);
-			}).forEach(function(portStr) {
-				var list = byPort[portStr];
-				if (list.length < 2)
-					return;
-				var names = list.map(function(sec) {
-					var n = String(sec.name || '').trim();
-					var doms = api.toArray(sec.domains).map(function(v) { return String(v || '').trim(); }).filter(Boolean);
-					return n || doms[0] || sec['.name'];
-				});
-				var anyFallback = list.some(function(sec) {
-					if (sec.sni_fallback != null && sec.sni_fallback !== '')
-						return sec.sni_fallback === '1';
-					return scopeDefaultUciValue(sec.access_scope || 'lan_only', 'sni_fallback') === '1';
-				});
-				shared.push({
-					port: Number(portStr),
-					names: names,
-					sniFallbackActive: anyFallback
-				});
-			});
-			return shared;
-		}
 
 		var bannerBox = E('div', { style: 'display:none;' });
 
@@ -420,20 +352,7 @@ return baseclass.extend({
 				]));
 			}
 
-			var sharedPorts = findSharedListenerGroups();
-			if (sharedPorts.length) {
-				var lines = sharedPorts.map(function(g) {
-					var policy = g.sniFallbackActive ? '已开启（任一站点开启即对该共享端口生效）' : '未开启';
-					return E('li', { style: api.WRAP_STYLE }, [
-						E('span', { style: api.MONO_STYLE }, '端口 ' + g.port),
-						document.createTextNode('（共享站点：' + g.names.join('、') + '）— 未知域名默认拒绝：' + policy)
-					]);
-				});
-				alerts.push(E('div', { 'class': 'alert-message notice', style: 'margin-bottom:10px;' }, [
-					E('p', { style: 'margin-bottom:4px;' }, E('strong', {}, '共享监听端口回退策略摘要')),
-					E('ul', { style: 'margin:0 0 0 18px;' }, lines)
-				]));
-			}
+
 
 			if (!alerts.length) {
 				bannerBox.style.display = 'none';
@@ -478,8 +397,8 @@ return baseclass.extend({
 
 		var map = new form.Map('guardlab');
 		var s = map.section(form.GridSection, 'site', '反代站点',
-			'配置 Nginx HTTP/HTTPS 反向代理站点；端口不得与 LuCI 管理入口冲突。修改后点击底部“保存并应用”生效。');
-		s.anonymous = false;
+			'站点与管理入口需使用不同端口。保存并应用后生效。');
+		s.anonymous = true;
 		s.addremove = true;
 		s.sortable = true;
 		s.nodescriptions = true;
@@ -487,12 +406,13 @@ return baseclass.extend({
 		s.modaltitle = function(section_id) {
 			var name = uci.get('guardlab', section_id, 'name');
 			var doms = api.toArray(uci.get('guardlab', section_id, 'domains')).filter(Boolean);
-			var label = name || doms[0] || section_id;
-			return label ? ('编辑站点：' + label) : '编辑反代站点';
+			var label = name || doms[0] || '';
+			return label ? ('编辑站点：' + label) : '新增站点';
 		};
 
 		s.renderSectionAdd = function(extra_class) {
 			var btn = E('button', {
+				type: 'button',
 				'class': 'cbi-button cbi-button-add',
 				'click': ui.createHandlerFn(this, 'handleAdd')
 			}, [ this.addbtntitle || _('Add') ]);
@@ -505,6 +425,7 @@ return baseclass.extend({
 			var id = generateUniqueSiteId();
 			uci.add('guardlab', 'site', id);
 			var initVals = getInitialSiteUciValues();
+			initVals.enabled = '1';
 			Object.keys(initVals).forEach(function(k) {
 				uci.set('guardlab', id, k, initVals[k]);
 			});
@@ -518,52 +439,6 @@ return baseclass.extend({
 			return this.renderMoreOptionsModal(id);
 		};
 
-		function openWildcardCopyModal(scheme, port, firstDomain) {
-			var suffix = firstDomain.slice(2);
-			var defaultHost = 'app.' + suffix;
-			var errNode = E('div', { 'class': 'alert-message danger', style: 'display:none;margin-top:8px;' });
-			var inputEl = E('input', {
-				type: 'text',
-				'class': 'cbi-input-text',
-				style: 'width:100%;margin-top:6px;',
-				value: defaultHost,
-				placeholder: defaultHost
-			});
-
-			ui.showModal('填写具体访问主机名', [
-				E('p', {}, '首域名为泛域名（' + firstDomain + '），请填写具体主机名后再复制访问地址：'),
-				inputEl,
-				errNode,
-				E('div', { 'class': 'right', style: 'margin-top:12px;' }, [
-					E('button', {
-						type: 'button',
-						'class': 'cbi-button cbi-button-neutral',
-						click: ui.hideModal
-					}, '取消'),
-					' ',
-					E('button', {
-						type: 'button',
-						'class': 'cbi-button cbi-button-action important',
-						click: function() {
-							var host = String(inputEl.value || '').trim();
-							if (!host || host.indexOf('*') !== -1 || host.length > 253 || !DOMAIN_RE.test(host)) {
-								errNode.style.display = '';
-								dom.content(errNode, '请输入有效的具体主机名（不含通配符 *），例如 ' + defaultHost + '。');
-								return;
-							}
-							var url = scheme + '://' + host + ':' + port;
-							ui.hideModal();
-							copyToClipboard(url).then(function(ok) {
-								ui.addNotification(null, E('p', {}, ok
-									? ('已复制访问地址：' + url)
-									: ('剪贴板不可用，请手动复制：' + url)), ok ? 'info' : 'warning');
-							});
-						}
-					}, '复制地址')
-				])
-			]);
-		}
-
 		s.renderRowActions = function(section_id) {
 			var td = form.GridSection.prototype.renderRowActions.call(this, section_id);
 			var container = (td && td.firstElementChild) ? td.firstElementChild : td;
@@ -572,7 +447,7 @@ return baseclass.extend({
 			var cloneBtn = E('button', {
 				type: 'button',
 				'class': 'cbi-button cbi-button-neutral',
-				title: '复制站点为停用副本',
+				title: '复制为停用副本',
 				click: ui.createHandlerFn(self, function() {
 					var src = uci.get('guardlab', section_id) || {};
 					var newId = generateUniqueSiteId();
@@ -601,44 +476,15 @@ return baseclass.extend({
 					return map.render().then(function() {
 						renderBanner();
 						ui.addNotification(null, E('p', {},
-							'已复制站点（默认停用）。启用前请检查并解决端口或域名冲突。'), 'info');
+							'已复制站点（默认停用），启用前请检查端口或域名冲突。'), 'info');
 						return self.renderMoreOptionsModal(newId);
 					});
 				})
-			}, '复制站点');
-
-			var copyUrlBtn = E('button', {
-				type: 'button',
-				'class': 'cbi-button cbi-button-neutral',
-				title: '复制站点访问地址',
-				click: function() {
-					var tlsOn = uci.get('guardlab', section_id, 'tls') !== '0';
-					var scheme = tlsOn ? 'https' : 'http';
-					var port = api.parsePort(uci.get('guardlab', section_id, 'listen_port'));
-					var domains = api.toArray(uci.get('guardlab', section_id, 'domains'))
-						.map(function(d) { return String(d || '').trim(); })
-						.filter(Boolean);
-					if (isNaN(port) || !domains.length) {
-						ui.addNotification(null, E('p', {}, '请先配置有效监听端口和至少一个域名后再复制访问地址。'), 'warning');
-						return;
-					}
-					var firstDomain = domains[0];
-					if (firstDomain.indexOf('*.') === 0) {
-						openWildcardCopyModal(scheme, port, firstDomain);
-						return;
-					}
-					var url = scheme + '://' + firstDomain + ':' + port;
-					copyToClipboard(url).then(function(ok) {
-						ui.addNotification(null, E('p', {}, ok
-							? ('已复制访问地址：' + url)
-							: ('剪贴板不可用，请手动复制：' + url)), ok ? 'info' : 'warning');
-					});
-				}
-			}, '复制访问地址');
+			}, '复制');
 
 			if (container) {
+				container.appendChild(document.createTextNode(' '));
 				container.appendChild(cloneBtn);
-				container.appendChild(copyUrlBtn);
 			}
 			return td;
 		};
@@ -651,12 +497,13 @@ return baseclass.extend({
 		var o;
 
 		// === Grid columns & Basic tab ===
-		o = s.taboption('basic', form.Flag, 'enabled', '启用');
-		o.default = '0';
+		o = s.option(form.Flag, 'enabled', '启用');
+		o.modalonly = false;
+		o.default = '1';
 		o.rmempty = false;
 		o.editable = true;
 
-		var colSite = s.option(form.DummyValue, '_col_site', '名称与域名');
+		var colSite = s.option(form.DummyValue, '_col_site', '站点');
 		colSite.write = function() {};
 		colSite.remove = function() {};
 		colSite.textvalue = function(section_id) {
@@ -683,19 +530,24 @@ return baseclass.extend({
 		o = s.taboption('basic', form.Value, 'name', '站点名称');
 		o.modalonly = true;
 		o.rmempty = true;
-		o.placeholder = '可选；留空时列表优先显示首域名';
+		o.placeholder = '留空时显示首域名';
 
-		var domainsOpt = s.taboption('basic', form.DynamicList, 'domains', '域名列表');
+		var domainsOpt = s.taboption('basic', form.DynamicList, 'domains', '域名');
 		domainsOpt.modalonly = true;
 		domainsOpt.rmempty = false;
-		domainsOpt.placeholder = 'app.example.test 或 *.example.test';
+		domainsOpt.placeholder = '如 app.example.com 或 *.example.com';
 		domainsOpt.validate = function(section_id, value) {
-			var list = api.toArray(value).map(function(v) { return String(v || '').trim(); }).filter(Boolean);
-			if (!list.length)
-				return '至少需填写一个域名。';
+			var cur = String(value || '').trim();
+			var all = api.toArray(this.formvalue(section_id))
+				.map(function(v) { return String(v || '').trim(); })
+				.filter(Boolean);
+			if (!cur)
+				return all.length ? true : '至少需填写一个域名。';
+			if (cur.length > 253 || !DOMAIN_RE.test(cur))
+				return '域名格式无效：' + cur;
 			var seen = {};
-			for (var i = 0; i < list.length; i++) {
-				var d = list[i];
+			for (var i = 0; i < all.length; i++) {
+				var d = all[i];
 				if (d.length > 253 || !DOMAIN_RE.test(d))
 					return '域名格式无效：' + d;
 				var low = d.toLowerCase();
@@ -706,7 +558,7 @@ return baseclass.extend({
 			return true;
 		};
 
-		var colProtoPort = s.option(form.DummyValue, '_col_proto_port', '协议与端口');
+		var colProtoPort = s.option(form.DummyValue, '_col_proto_port', '监听');
 		colProtoPort.write = function() {};
 		colProtoPort.remove = function() {};
 		colProtoPort.textvalue = function(section_id) {
@@ -715,27 +567,36 @@ return baseclass.extend({
 			return E('span', { style: api.MONO_STYLE }, (tlsOn ? 'HTTPS' : 'HTTP') + ':' + (port || '未设'));
 		};
 
+		function getActiveModalSection() {
+			var mapNode = typeof s.getActiveModalMap === 'function' ? s.getActiveModalMap() : null;
+			var modalMap = mapNode ? dom.findClassInstance(mapNode) : null;
+			if (modalMap && Array.isArray(modalMap.children) && modalMap.children.length)
+				return modalMap.children[0];
+			return null;
+		}
+
 		var portWarnNodes = {};
-		function syncSharedPortWarning(section_id) {
+		function syncSharedPortWarning(section_id, sec) {
 			var warnEl = portWarnNodes[section_id];
 			if (!warnEl || !document.body.contains(warnEl))
 				return;
-			var p = api.parsePort(listenPortOpt.formvalue(section_id));
+			var activeSec = sec || getActiveModalSection() || s;
+			var p = api.parsePort(activeSec.formvalue(section_id, 'listen_port'));
 			if (isNaN(p)) {
 				warnEl.style.display = 'none';
 				dom.content(warnEl, []);
 				return;
 			}
-			var currentTls = tlsOpt.formvalue(section_id) === '1';
+			var currentTls = activeSec.formvalue(section_id, 'tls') === '1';
 			var others = [];
 			var tlsMismatch = false;
-			uci.sections('guardlab', 'site', function(sec) {
-				if (!sec || sec['.name'] === section_id)
+			uci.sections('guardlab', 'site', function(item) {
+				if (!item || item['.name'] === section_id)
 					return;
-				if (api.parsePort(sec.listen_port) !== p)
+				if (api.parsePort(item.listen_port) !== p)
 					return;
-				others.push(getSiteDisplayLabel(sec));
-				if (sec.enabled === '1' && (sec.tls !== '0') !== currentTls)
+				others.push(getSiteDisplayLabel(item));
+				if (item.enabled === '1' && (item.tls !== '0') !== currentTls)
 					tlsMismatch = true;
 			});
 			if (!others.length) {
@@ -751,10 +612,10 @@ return baseclass.extend({
 		}
 
 		var listenPortOpt = s.taboption('basic', form.Value, 'listen_port', '监听端口',
-			'必填，范围 1–65535；不可与 LuCI HTTP/HTTPS 端口冲突（无论绑定 IP）。');
+			'不可与管理入口端口冲突。');
 		listenPortOpt.modalonly = true;
 		listenPortOpt.datatype = 'range(1,65535)';
-		listenPortOpt.placeholder = '必填，如 8443';
+		listenPortOpt.placeholder = '如 8443';
 		listenPortOpt.rmempty = false;
 		listenPortOpt.default = '';
 		listenPortOpt.renderWidget = function(section_id, option_index, cfgvalue) {
@@ -771,9 +632,9 @@ return baseclass.extend({
 			if (isNaN(p))
 				return '请输入 1–65535 之间的有效监听端口。';
 			if (luciEntry.http_enabled && p === Number(luciEntry.http_port))
-				return '监听端口与 LuCI HTTP 端口 (' + luciEntry.http_port + ') 冲突。';
+				return '监听端口与管理入口 HTTP 端口 (' + luciEntry.http_port + ') 冲突。';
 			if (luciEntry.https_enabled && p === Number(luciEntry.https_port))
-				return '监听端口与 LuCI HTTPS 端口 (' + luciEntry.https_port + ') 冲突。';
+				return '监听端口与管理入口 HTTPS 端口 (' + luciEntry.https_port + ') 冲突。';
 			return true;
 		};
 
@@ -782,11 +643,10 @@ return baseclass.extend({
 		tlsOpt.default = '1';
 		tlsOpt.rmempty = false;
 		tlsOpt.onchange = function(ev, section_id) {
-			syncSharedPortWarning(section_id);
+			syncSharedPortWarning(section_id, this.section);
 		};
 
-		var upstreamOpt = s.taboption('basic', form.Value, 'upstream', '上游完整地址',
-			'例如 http://127.0.0.1:8123 或 https://198.51.100.10:8443');
+		var upstreamOpt = s.taboption('basic', form.Value, 'upstream', '上游地址');
 		upstreamOpt.rmempty = false;
 		upstreamOpt.placeholder = 'http://127.0.0.1:8123';
 		upstreamOpt.textvalue = function(section_id) {
@@ -803,7 +663,7 @@ return baseclass.extend({
 		o.rmempty = false;
 
 		var scopeOpt = s.taboption('basic', form.ListValue, 'access_scope', '访问范围',
-			'控制 Nginx 层来源访问策略；公网端口放行仍归 fw4 管理。');
+			'控制谁能访问此站点；选“公网开放”仍需在防火墙开放对应端口。');
 		scopeOpt.value('lan_only', '仅局域网');
 		scopeOpt.value('allowlist_only', '仅白名单');
 		scopeOpt.value('public', '公网开放');
@@ -814,7 +674,7 @@ return baseclass.extend({
 			return SCOPE_LABELS[v] || v;
 		};
 
-		var colStatus = s.option(form.DummyValue, '_col_status', '生效状态');
+		var colStatus = s.option(form.DummyValue, '_col_status', '状态');
 		colStatus.write = function() {};
 		colStatus.remove = function() {};
 		colStatus.textvalue = function(section_id) {
@@ -825,8 +685,7 @@ return baseclass.extend({
 		};
 
 		// === HTTPS tab ===
-		var certPreset = s.taboption('https', form.ListValue, '_cert_preset', 'ACME 证书',
-			'按证书与私钥路径匹配选择；仅读取公开证书元数据，不返回私钥内容。');
+		var certPreset = s.taboption('https', form.ListValue, '_cert_preset', '证书');
 		certPreset.modalonly = true;
 		certPreset.depends('tls', '1');
 		certPreset.retain = true;
@@ -852,42 +711,24 @@ return baseclass.extend({
 		certPreset.validate = function(section_id, value) {
 			if (this.section.formvalue(section_id, 'tls') !== '1')
 				return true;
-			var showDetails = this.section.formvalue(section_id, '_show_cert_details') === '1';
-			if (showDetails)
-				return true;
-			if (value && value.indexOf('|') !== -1)
-				return true;
-			var cp = String(this.section.formvalue(section_id, 'cert_path') || uci.get('guardlab', section_id, 'cert_path') || '').trim();
-			var kp = String(this.section.formvalue(section_id, 'key_path') || uci.get('guardlab', section_id, 'key_path') || '').trim();
-			if (validateSafePath(cp, '证书') === true && validateSafePath(kp, '私钥') === true)
-				return true;
-			return '请选择 ACME 证书，或勾选下方“展开证书路径与 SAN 详情”填写自定义路径。';
+			return true;
 		};
 		certPreset.write = function(section_id, value) {
 			if (this.section.formvalue(section_id, 'tls') !== '1')
-				return;
-			if (this.section.formvalue(section_id, '_show_cert_details') === '1')
 				return;
 			if (value && value.indexOf('|') !== -1) {
 				var sep = value.indexOf('|');
 				uci.set('guardlab', section_id, 'cert_path', value.slice(0, sep));
 				uci.set('guardlab', section_id, 'key_path', value.slice(sep + 1));
-				return;
-			}
-			var cp = String(this.section.formvalue(section_id, 'cert_path') || '').trim();
-			var kp = String(this.section.formvalue(section_id, 'key_path') || '').trim();
-			if (cp && kp) {
-				uci.set('guardlab', section_id, 'cert_path', cp);
-				uci.set('guardlab', section_id, 'key_path', kp);
 			}
 		};
 		certPreset.remove = function() {};
 
 		var certSummaryNodes = {};
-		var certSanNodes = {};
 
-		function getCurrentSiteDomains(section_id) {
-			var raw = domainsOpt.formvalue(section_id);
+		function getCurrentSiteDomains(section_id, sec) {
+			var activeSec = sec || getActiveModalSection() || s;
+			var raw = activeSec.formvalue(section_id, 'domains');
 			var list = api.toArray(raw).map(function(v) { return String(v || '').trim(); }).filter(Boolean);
 			if (!list.length && raw == null) {
 				list = api.toArray(uci.get('guardlab', section_id, 'domains'))
@@ -897,38 +738,47 @@ return baseclass.extend({
 			return list;
 		}
 
-		function getCurrentCertPaths(section_id) {
-			var showDetails = showCertDetailsOpt.formvalue(section_id) === '1';
-			if (showDetails) {
-				return {
-					certPath: String(certPathOpt.formvalue(section_id) || '').trim(),
-					keyPath: String(keyPathOpt.formvalue(section_id) || '').trim()
-				};
+		function getCurrentCertSelection(section_id, sec, overridePresetVal) {
+			var activeSec = sec || getActiveModalSection() || s;
+			var presetVal = '';
+			if (overridePresetVal != null) {
+				presetVal = String(overridePresetVal);
+			} else {
+				var presetEl = activeSec.getUIElement(section_id, '_cert_preset');
+				if (presetEl && typeof presetEl.getValue === 'function')
+					presetVal = String(presetEl.getValue() || '');
+				else
+					presetVal = String(activeSec.formvalue(section_id, '_cert_preset') || '');
 			}
-			var presetVal = String(certPreset.formvalue(section_id) || '');
+
 			if (presetVal && presetVal.indexOf('|') !== -1) {
 				var sep = presetVal.indexOf('|');
 				return {
+					isCustom: false,
 					certPath: presetVal.slice(0, sep),
 					keyPath: presetVal.slice(sep + 1)
 				};
 			}
+			var cpRaw = activeSec.formvalue(section_id, 'cert_path');
+			var kpRaw = activeSec.formvalue(section_id, 'key_path');
 			return {
-				certPath: String(uci.get('guardlab', section_id, 'cert_path') || '').trim(),
-				keyPath: String(uci.get('guardlab', section_id, 'key_path') || '').trim()
+				isCustom: true,
+				certPath: String(cpRaw != null ? cpRaw : (uci.get('guardlab', section_id, 'cert_path') || '')).trim(),
+				keyPath: String(kpRaw != null ? kpRaw : (uci.get('guardlab', section_id, 'key_path') || '')).trim()
 			};
 		}
 
-		function renderCertSummaryContent(node, section_id) {
-			var paths = getCurrentCertPaths(section_id);
-			var matched = findCertByPaths(paths.certPath, paths.keyPath);
-			if (!paths.certPath && !paths.keyPath) {
-				dom.content(node, E('span', {}, '尚未选择证书。'));
+		function renderCertSummaryContent(node, section_id, sec, overridePresetVal) {
+			var activeSec = sec || getActiveModalSection() || s;
+			var sel = getCurrentCertSelection(section_id, activeSec, overridePresetVal);
+			if (!sel.certPath && !sel.keyPath) {
+				dom.content(node, E('span', {}, sel.isCustom ? '请在下方填写证书和私钥路径。' : '尚未选择证书。'));
 				return;
 			}
+			var matched = findCertByPaths(sel.certPath, sel.keyPath);
 			if (!matched) {
 				dom.content(node, E('span', { style: api.WRAP_STYLE },
-					'自定义证书路径：' + paths.certPath + '（未匹配到 ACME 目录扫描元数据）'));
+					'自定义证书：' + (sel.certPath || '未填写证书路径')));
 				return;
 			}
 
@@ -951,12 +801,20 @@ return baseclass.extend({
 				])
 			];
 
+			var sans = Array.isArray(matched.dns_names) && matched.dns_names.length
+				? matched.dns_names
+				: (matched.common_name ? [ matched.common_name ] : []);
+			if (sans.length) {
+				children.push(E('div', { style: 'margin-top:4px;font-size:90%;opacity:0.85;' + api.WRAP_STYLE },
+					'覆盖域名：' + sans.join(', ')));
+			}
+
 			if (status === 'expired' || status === 'not_yet_valid' || status === 'key_mismatch' || status === 'unreadable') {
 				children.push(E('div', { 'class': 'alert-message danger', style: 'margin-top:6px;' },
 					'当前证书状态为“' + statusText + '”，无法通过服务端 TLS 校验。'));
 			}
 
-			var uncovered = getUncoveredDomains(matched, getCurrentSiteDomains(section_id));
+			var uncovered = getUncoveredDomains(matched, getCurrentSiteDomains(section_id, activeSec));
 			if (uncovered.length) {
 				children.push(E('div', { 'class': 'alert-message warning', style: 'margin-top:6px;' + api.WRAP_STYLE },
 					'域名覆盖警告：所选证书未覆盖以下站点域名：' + uncovered.join('、')));
@@ -965,31 +823,9 @@ return baseclass.extend({
 			dom.content(node, children);
 		}
 
-		function renderCertSanContent(node, section_id) {
-			var paths = getCurrentCertPaths(section_id);
-			var matched = findCertByPaths(paths.certPath, paths.keyPath);
-			if (!matched) {
-				dom.content(node, E('span', {}, '暂无 SAN 元数据（自定义路径或未扫描到匹配证书）。'));
-				return;
-			}
-			var sans = Array.isArray(matched.dns_names) ? matched.dns_names : [];
-			var rows = [];
-			if (matched.common_name)
-				rows.push(E('div', { style: api.WRAP_STYLE }, 'CN: ' + matched.common_name));
-			rows.push(E('div', { style: api.WRAP_STYLE },
-				'SAN: ' + (sans.length ? sans.join(', ') : '无')));
-			if (matched.not_before || matched.not_after)
-				rows.push(E('div', { style: api.MONO_STYLE },
-					'有效期: ' + (matched.not_before ? api.fmtTime(matched.not_before) : '—') +
-					' 至 ' + (matched.not_after ? api.fmtTime(matched.not_after) : '—')));
-			dom.content(node, rows);
-		}
-
-		function refreshCertSummaryAndSan(section_id) {
+		function refreshCertSummary(section_id, sec, overridePresetVal) {
 			if (certSummaryNodes[section_id] && document.body.contains(certSummaryNodes[section_id]))
-				renderCertSummaryContent(certSummaryNodes[section_id], section_id);
-			if (certSanNodes[section_id] && document.body.contains(certSanNodes[section_id]))
-				renderCertSanContent(certSanNodes[section_id], section_id);
+				renderCertSummaryContent(certSummaryNodes[section_id], section_id, sec, overridePresetVal);
 		}
 
 		var certSummaryOpt = s.taboption('https', form.DummyValue, '_cert_summary', '证书状态');
@@ -1001,67 +837,48 @@ return baseclass.extend({
 		certSummaryOpt.renderWidget = function(section_id) {
 			var box = E('div', {});
 			certSummaryNodes[section_id] = box;
-			renderCertSummaryContent(box, section_id);
+			renderCertSummaryContent(box, section_id, this.section);
 			return box;
 		};
 
-		var showCertDetailsOpt = s.taboption('https', form.Flag, '_show_cert_details', '展开证书路径与 SAN 详情');
-		showCertDetailsOpt.modalonly = true;
-		showCertDetailsOpt.depends('tls', '1');
-		showCertDetailsOpt.retain = true;
-		showCertDetailsOpt.cfgvalue = function() { return '0'; };
-		showCertDetailsOpt.write = function() {};
-		showCertDetailsOpt.remove = function() {};
-		showCertDetailsOpt.onchange = function(ev, section_id) {
-			refreshCertSummaryAndSan(section_id);
-		};
-
-		var certPathOpt = s.taboption('https', form.Value, 'cert_path', '证书路径',
-			'例如 /etc/ssl/acme/example.test.fullchain.crt');
+		var certPathOpt = s.taboption('https', form.Value, 'cert_path', '证书路径');
 		certPathOpt.modalonly = true;
-		certPathOpt.depends({ tls: '1', _show_cert_details: '1' });
+		certPathOpt.depends({ tls: '1', _cert_preset: '' });
 		certPathOpt.retain = true;
 		certPathOpt.rmempty = false;
-		certPathOpt.placeholder = '/etc/ssl/acme/example.test.fullchain.crt';
+		certPathOpt.placeholder = '/etc/ssl/acme/example.com.fullchain.crt';
 		certPathOpt.validate = function(section_id, value) {
 			if (this.section.formvalue(section_id, 'tls') !== '1')
+				return true;
+			var presetVal = String(this.section.formvalue(section_id, '_cert_preset') || '');
+			if (presetVal && presetVal.indexOf('|') !== -1)
 				return true;
 			return validateSafePath(value, '证书');
 		};
 
-		var keyPathOpt = s.taboption('https', form.Value, 'key_path', '私钥路径',
-			'例如 /etc/ssl/acme/example.test.key');
+		var keyPathOpt = s.taboption('https', form.Value, 'key_path', '私钥路径');
 		keyPathOpt.modalonly = true;
-		keyPathOpt.depends({ tls: '1', _show_cert_details: '1' });
+		keyPathOpt.depends({ tls: '1', _cert_preset: '' });
 		keyPathOpt.retain = true;
 		keyPathOpt.rmempty = false;
-		keyPathOpt.placeholder = '/etc/ssl/acme/example.test.key';
+		keyPathOpt.placeholder = '/etc/ssl/acme/example.com.key';
 		keyPathOpt.validate = function(section_id, value) {
 			if (this.section.formvalue(section_id, 'tls') !== '1')
+				return true;
+			var presetVal = String(this.section.formvalue(section_id, '_cert_preset') || '');
+			if (presetVal && presetVal.indexOf('|') !== -1)
 				return true;
 			return validateSafePath(value, '私钥');
 		};
 
-		var certSanOpt = s.taboption('https', form.DummyValue, '_cert_san_list', '证书 SAN 列表');
-		certSanOpt.modalonly = true;
-		certSanOpt.depends({ tls: '1', _show_cert_details: '1' });
-		certSanOpt.retain = true;
-		certSanOpt.write = function() {};
-		certSanOpt.remove = function() {};
-		certSanOpt.renderWidget = function(section_id) {
-			var box = E('div', {});
-			certSanNodes[section_id] = box;
-			renderCertSanContent(box, section_id);
-			return box;
-		};
-
 		certPreset.onchange = function(ev, section_id, value) {
+			var sec = this.section;
+			var certEl = sec.getUIElement(section_id, 'cert_path');
+			var keyEl = sec.getUIElement(section_id, 'key_path');
 			if (value && value.indexOf('|') !== -1) {
 				var sep = value.indexOf('|');
 				var cp = value.slice(0, sep);
 				var kp = value.slice(sep + 1);
-				var certEl = s.getUIElement(section_id, 'cert_path');
-				var keyEl = s.getUIElement(section_id, 'key_path');
 				if (certEl) {
 					certEl.setValue(cp);
 					if (typeof certEl.triggerValidation === 'function')
@@ -1072,12 +889,37 @@ return baseclass.extend({
 					if (typeof keyEl.triggerValidation === 'function')
 						keyEl.triggerValidation();
 				}
+			} else {
+				var curCp = certEl && typeof certEl.getValue === 'function' ? String(certEl.getValue() || '').trim() : '';
+				var curKp = keyEl && typeof keyEl.getValue === 'function' ? String(keyEl.getValue() || '').trim() : '';
+				if (findCertByPaths(curCp, curKp)) {
+					if (certEl) {
+						certEl.setValue('');
+						if (typeof certEl.triggerValidation === 'function')
+							certEl.triggerValidation();
+					}
+					if (keyEl) {
+						keyEl.setValue('');
+						if (typeof keyEl.triggerValidation === 'function')
+							keyEl.triggerValidation();
+					}
+				}
 			}
-			refreshCertSummaryAndSan(section_id);
+			if (sec.map && typeof sec.map.checkDepends === 'function')
+				sec.map.checkDepends();
+			refreshCertSummary(section_id, sec, value);
 		};
 
+		o = s.taboption('https', form.Flag, 'force_https', '自动跳转 HTTPS',
+			'用 HTTP 访问此端口时自动跳转到 HTTPS。');
+		o.modalonly = true;
+		o.depends('tls', '1');
+		o.retain = true;
+		o.default = '1';
+		o.rmempty = false;
+
 		o = s.taboption('https', form.Flag, 'hsts', '启用 HSTS',
-			'发送 Strict-Transport-Security 响应头（max-age=31536000）。');
+			'通知浏览器后续自动使用 HTTPS 访问。');
 		o.modalonly = true;
 		o.depends('tls', '1');
 		o.retain = true;
@@ -1085,37 +927,41 @@ return baseclass.extend({
 		o.rmempty = false;
 
 		// === Access & Protection tab ===
-		o = s.taboption('access', form.DynamicList, 'allow_cidrs', '允许网段（CIDR/IP）',
-			'仅白名单模式下至少填写一条；公网开放模式下仅作优先放行条目，不会限制为白名单模式（其余来源仍默认放行）。');
+		o = s.taboption('access', form.DynamicList, 'allow_cidrs', '允许访问的 IP / 网段',
+			'“仅白名单”模式必填；“公网开放”模式下优先放行。');
 		o.modalonly = true;
 		o.depends('access_scope', 'allowlist_only');
 		o.depends('access_scope', 'public');
 		o.retain = true;
-		o.rmempty = false;
-		o.placeholder = '198.51.100.0/24';
+		o.rmempty = true;
+		o.placeholder = '如 198.51.100.0/24';
 		o.validate = function(section_id, value) {
-			var list = api.toArray(value).map(function(v) { return String(v || '').trim(); }).filter(Boolean);
+			var cur = String(value || '').trim();
+			var all = api.toArray(this.formvalue(section_id))
+				.map(function(v) { return String(v || '').trim(); })
+				.filter(Boolean);
 			var scope = this.section.formvalue(section_id, 'access_scope');
-			if (scope === 'allowlist_only' && !list.length)
-				return '“仅白名单”模式至少需填写一条允许网段。';
-			for (var i = 0; i < list.length; i++) {
-				if (!api.isValidCIDROrIP(list[i]))
-					return 'IP/CIDR 格式无效：' + list[i];
+			if (!cur) {
+				if (scope === 'allowlist_only' && !all.length)
+					return '“仅白名单”模式至少需填写一条允许网段。';
+				return true;
 			}
+			if (!api.isValidCIDROrIP(cur))
+				return 'IP/CIDR 格式无效：' + cur;
 			return true;
 		};
 
-		o = s.taboption('access', form.DynamicList, 'deny_cidrs', '拒绝网段（CIDR/IP）',
-			'在所有访问范围下均生效。规则优先级：仅局域网与仅白名单下先匹配拒绝网段再匹配允许/局域网规则；公网开放下先匹配允许网段放行，再匹配拒绝网段拒绝，未命中规则默认放行。');
+		o = s.taboption('access', form.DynamicList, 'deny_cidrs', '禁止访问的 IP / 网段',
+			'可选，填写需要拉黑的 IP 或网段。');
 		o.modalonly = true;
 		o.rmempty = true;
-		o.placeholder = '203.0.113.0/24';
+		o.placeholder = '如 203.0.113.0/24';
 		o.validate = function(section_id, value) {
-			var list = api.toArray(value).map(function(v) { return String(v || '').trim(); }).filter(Boolean);
-			for (var i = 0; i < list.length; i++) {
-				if (!api.isValidCIDROrIP(list[i]))
-					return 'IP/CIDR 格式无效：' + list[i];
-			}
+			var cur = String(value || '').trim();
+			if (!cur)
+				return true;
+			if (!api.isValidCIDROrIP(cur))
+				return 'IP/CIDR 格式无效：' + cur;
 			return true;
 		};
 
@@ -1139,45 +985,31 @@ return baseclass.extend({
 			return opt;
 		}
 
-		var sniOpt = s.taboption('access', form.Flag, 'sni_fallback', '未知域名默认拒绝',
-			'HTTPS 下拒绝未知 SNI 握手；HTTP 下直接返回 444。共享监听端口时，只要任一已启用站点开启此项，即对该端口整体生效。');
+		var sniOpt = s.taboption('access', form.Flag, 'sni_fallback', '拒绝未知域名',
+			'拦截直接用 IP 或未配置域名发起的访问。');
 		sniOpt.modalonly = true;
 		sniOpt.default = '0';
 		sniOpt.rmempty = false;
 		registerInheritedField('sni_fallback', sniOpt);
 
-		o = s.taboption('access', form.Flag, 'security_headers', '添加安全响应头',
-			'发送 X-Content-Type-Options 与 Referrer-Policy。');
-		o.modalonly = true;
-		o.default = '1';
-		o.rmempty = false;
-
-		o = s.taboption('access', form.ListValue, 'x_frame_options', 'X-Frame-Options');
-		o.modalonly = true;
-		o.depends('security_headers', '1');
-		o.retain = true;
-		o.value('SAMEORIGIN', 'SAMEORIGIN');
-		o.value('DENY', 'DENY');
-		o.value('off', '关闭');
-		o.default = 'SAMEORIGIN';
-
-		var probeOpt = s.taboption('access', form.Flag, 'probe_block', '敏感路径探测拦截',
-			'命中 /.env、/.git、/wp-login.php 等路径直接返回 444。');
+		var probeOpt = s.taboption('access', form.Flag, 'probe_block', '拦截恶意路径扫描',
+			'自动拦截 /.env、/.git、/wp-login.php 等常见扫描路径。');
 		probeOpt.modalonly = true;
 		probeOpt.default = '0';
 		probeOpt.rmempty = false;
 		registerInheritedField('probe_block', probeOpt);
 
-		var limitModeOpt = s.taboption('access', form.ListValue, 'limit_mode', '限流模式');
+		var limitModeOpt = s.taboption('access', form.ListValue, 'limit_mode', '访问限流',
+			'防止单个 IP 高频刷接口或暴力请求。');
 		limitModeOpt.modalonly = true;
 		limitModeOpt.value('off', '关闭');
-		limitModeOpt.value('relaxed', '宽松（20 r/s, burst 60, conn 30）');
-		limitModeOpt.value('strict', '严格（5 r/s, burst 15, conn 10）');
+		limitModeOpt.value('relaxed', '宽松（日常推荐）');
+		limitModeOpt.value('strict', '严格（高频防护）');
 		limitModeOpt.value('custom', '自定义');
 		limitModeOpt.default = 'off';
 		registerInheritedField('limit_mode', limitModeOpt);
 
-		o = s.taboption('access', form.Value, 'limit_rate', '自定义速率（r/s）');
+		o = s.taboption('access', form.Value, 'limit_rate', '每秒请求数');
 		o.modalonly = true;
 		o.depends('limit_mode', 'custom');
 		o.retain = true;
@@ -1185,7 +1017,7 @@ return baseclass.extend({
 		o.default = '20';
 		o.rmempty = false;
 
-		o = s.taboption('access', form.Value, 'limit_burst', '自定义突发（burst）');
+		o = s.taboption('access', form.Value, 'limit_burst', '突发允许数');
 		o.modalonly = true;
 		o.depends('limit_mode', 'custom');
 		o.retain = true;
@@ -1193,7 +1025,7 @@ return baseclass.extend({
 		o.default = '60';
 		o.rmempty = false;
 
-		o = s.taboption('access', form.Value, 'limit_conn', '自定义并发连接（conn）');
+		o = s.taboption('access', form.Value, 'limit_conn', '单 IP 最大并发');
 		o.modalonly = true;
 		o.depends('limit_mode', 'custom');
 		o.retain = true;
@@ -1201,16 +1033,17 @@ return baseclass.extend({
 		o.default = '30';
 		o.rmempty = false;
 
-		var linkageModeOpt = s.taboption('access', form.ListValue, 'linkage_mode', '联动覆盖',
-			'仅可保持或降级全局联动策略，无法将全局模式升级为主动封禁。');
+		var linkageModeOpt = s.taboption('access', form.ListValue, 'linkage_mode', '触发防火墙自动封禁',
+			'站点遭攻击时是否联动防火墙封禁来源 IP。');
 		linkageModeOpt.modalonly = true;
-		linkageModeOpt.value('inherit', '继承全局');
-		linkageModeOpt.value('monitor', '仅观察');
+		linkageModeOpt.value('inherit', '跟随全局设置');
+		linkageModeOpt.value('monitor', '仅记录不封禁');
 		linkageModeOpt.value('off', '关闭');
 		linkageModeOpt.default = 'off';
 		registerInheritedField('linkage_mode', linkageModeOpt);
 
 		scopeOpt.onchange = function(ev, section_id, newScope) {
+			var sec = this.section;
 			var editInfo = modalEditState[section_id];
 			isApplyingScopeDefaults = true;
 			try {
@@ -1222,15 +1055,15 @@ return baseclass.extend({
 					if (uciVal != null && uciVal !== '' && !isFreshAdded)
 						return;
 					var nextVal = scopeDefaultUciValue(newScope, field);
-					var uiEl = s.getUIElement(section_id, field);
+					var uiEl = sec.getUIElement(section_id, field);
 					if (uiEl && typeof uiEl.setValue === 'function') {
 						uiEl.setValue(nextVal);
 						if (uiEl.node)
 							uiEl.node.dispatchEvent(new Event('change', { bubbles: true }));
 					}
 				});
-				if (typeof s.checkDepends === 'function')
-					s.checkDepends();
+				if (sec.map && typeof sec.map.checkDepends === 'function')
+					sec.map.checkDepends();
 			} finally {
 				isApplyingScopeDefaults = false;
 			}
@@ -1238,25 +1071,24 @@ return baseclass.extend({
 
 		// === Advanced tab ===
 		o = s.taboption('advanced', form.Value, 'listen_ip', '监听 IP',
-			'留空监听全部 IPv4 地址。');
+			'通常留空；仅需绑定特定网卡地址时填写。');
 		o.modalonly = true;
 		o.rmempty = true;
-		o.placeholder = '留空监听全部 IPv4 地址';
+		o.placeholder = '留空表示监听全部 IPv4';
 		o.validate = function(section_id, value) {
 			var v = String(value || '').trim();
 			return !v || api.isValidIP(v) || '监听 IP 格式无效。';
 		};
 
-		o = s.taboption('advanced', form.Flag, 'ipv6', '监听 IPv6',
-			'未指定监听 IP 时同时监听 [::]:端口。');
+		o = s.taboption('advanced', form.Flag, 'ipv6', '监听 IPv6');
 		o.modalonly = true;
 		o.depends('listen_ip', '');
 		o.retain = true;
 		o.default = '0';
 		o.rmempty = false;
 
-		o = s.taboption('advanced', form.Value, 'max_body_size', '最大请求体',
-			'例如 64m、128m、1g（0 表示不限制）。');
+		o = s.taboption('advanced', form.Value, 'max_body_size', '单次上传限制',
+			'允许上传的最大文件大小，如 64m、1g，填 0 不限制。');
 		o.modalonly = true;
 		o.default = '64m';
 		o.placeholder = '64m';
@@ -1266,62 +1098,54 @@ return baseclass.extend({
 			return MAX_BODY_RE.test(v) || '格式无效，例如 64m、1g 或 0。';
 		};
 
-		o = s.taboption('advanced', form.Value, 'read_timeout', '读取超时（秒）',
-			'范围 10–3600 秒。');
+		o = s.taboption('advanced', form.Value, 'read_timeout', '后端等待超时（秒）',
+			'后端服务响应慢或下载大文件时可适当调大。');
 		o.modalonly = true;
 		o.datatype = 'range(10,3600)';
 		o.default = '120';
 
-		var upstreamInsecureOpt = s.taboption('advanced', form.Flag, 'upstream_insecure', '忽略上游 TLS 证书校验',
-			'仅上游使用 https:// 且采用自签证书时开启。');
+		var upstreamInsecureOpt = s.taboption('advanced', form.Flag, 'upstream_insecure', '忽略后端自签证书',
+			'上游地址使用自签 HTTPS 证书时开启。');
 		upstreamInsecureOpt.modalonly = true;
 		upstreamInsecureOpt.retain = true;
 		upstreamInsecureOpt.default = '0';
 		upstreamInsecureOpt.rmempty = false;
 
-		function syncUpstreamInsecureVisibility(section_id) {
-			var insEl = s.getUIElement(section_id, 'upstream_insecure');
-			if (!insEl || !insEl.node || !document.body.contains(insEl.node))
+		function syncUpstreamInsecureVisibility(section_id, sec) {
+			var activeSec = sec || getActiveModalSection() || s;
+			var insEl = activeSec.getUIElement(section_id, 'upstream_insecure');
+			if (!insEl || !insEl.node)
 				return;
 			var row = findCbiValueRow(insEl.node);
 			if (!row)
 				return;
-			var uVal = upstreamOpt.formvalue(section_id);
+			var uVal = activeSec.formvalue(section_id, 'upstream');
 			if (uVal == null)
 				uVal = uci.get('guardlab', section_id, 'upstream') || '';
 			var isHttps = /^https:\/\//i.test(String(uVal).trim());
+			row.hidden = !isHttps;
 			row.style.display = isHttps ? '' : 'none';
 		}
 
-		o = s.taboption('advanced', form.DummyValue, '_direct_headers_note', '代理头策略');
-		o.modalonly = true;
-		o.write = function() {};
-		o.remove = function() {};
-		o.cfgvalue = function() {
-			return 'DDNS 直连模式：X-Real-IP / X-Forwarded-For / Host / X-Forwarded-Host / X-Forwarded-Proto / X-Forwarded-Port 由后端统一设置，无单独开关。';
-		};
-
 		function bindModalLiveListeners(section_id) {
-			var portEl = s.getUIElement(section_id, 'listen_port');
+			var sec = getActiveModalSection();
+			if (!sec)
+				return;
+			var portEl = sec.getUIElement(section_id, 'listen_port');
 			if (portEl && portEl.node) {
-				portEl.node.addEventListener('input', function() { syncSharedPortWarning(section_id); });
-				portEl.node.addEventListener('change', function() { syncSharedPortWarning(section_id); });
+				portEl.node.addEventListener('input', function() { syncSharedPortWarning(section_id, sec); });
+				portEl.node.addEventListener('change', function() { syncSharedPortWarning(section_id, sec); });
 			}
-			var upEl = s.getUIElement(section_id, 'upstream');
+			var upEl = sec.getUIElement(section_id, 'upstream');
 			if (upEl && upEl.node) {
-				upEl.node.addEventListener('input', function() { syncUpstreamInsecureVisibility(section_id); });
-				upEl.node.addEventListener('change', function() { syncUpstreamInsecureVisibility(section_id); });
+				upEl.node.addEventListener('input', function() { syncUpstreamInsecureVisibility(section_id, sec); });
+				upEl.node.addEventListener('change', function() { syncUpstreamInsecureVisibility(section_id, sec); });
+				upEl.node.addEventListener('blur', function() { syncUpstreamInsecureVisibility(section_id, sec); });
 			}
-			var cpEl = s.getUIElement(section_id, 'cert_path');
-			var kpEl = s.getUIElement(section_id, 'key_path');
+			var cpEl = sec.getUIElement(section_id, 'cert_path');
+			var kpEl = sec.getUIElement(section_id, 'key_path');
 			var syncManualCert = function() {
-				var cp = String(certPathOpt.formvalue(section_id) || '').trim();
-				var kp = String(keyPathOpt.formvalue(section_id) || '').trim();
-				var matched = findCertByPaths(cp, kp);
-				var presetEl = s.getUIElement(section_id, '_cert_preset');
-				if (presetEl && typeof presetEl.setValue === 'function')
-					presetEl.setValue(matched ? makeCertKey(matched.cert_path, matched.key_path) : '');
-				refreshCertSummaryAndSan(section_id);
+				refreshCertSummary(section_id, sec);
 			};
 			if (cpEl && cpEl.node) {
 				cpEl.node.addEventListener('input', syncManualCert);
@@ -1331,18 +1155,31 @@ return baseclass.extend({
 				kpEl.node.addEventListener('input', syncManualCert);
 				kpEl.node.addEventListener('change', syncManualCert);
 			}
-			var domEl = s.getUIElement(section_id, 'domains');
+			var domEl = sec.getUIElement(section_id, 'domains');
 			if (domEl && domEl.node) {
-				domEl.node.addEventListener('input', function() { refreshCertSummaryAndSan(section_id); });
-				domEl.node.addEventListener('change', function() { refreshCertSummaryAndSan(section_id); });
+				domEl.node.addEventListener('input', function() { refreshCertSummary(section_id, sec); });
+				domEl.node.addEventListener('change', function() { refreshCertSummary(section_id, sec); });
 				domEl.node.addEventListener('click', function() {
-					setTimeout(function() { refreshCertSummaryAndSan(section_id); }, 0);
+					setTimeout(function() { refreshCertSummary(section_id, sec); }, 0);
+				});
+			}
+			var modalEl = document.querySelector('.modal .cbi-tabmenu');
+			if (modalEl) {
+				modalEl.addEventListener('click', function() {
+					setTimeout(function() {
+						syncUpstreamInsecureVisibility(section_id, sec);
+						refreshCertSummary(section_id, sec);
+					}, 0);
 				});
 			}
 
-			syncSharedPortWarning(section_id);
-			syncUpstreamInsecureVisibility(section_id);
-			refreshCertSummaryAndSan(section_id);
+			syncSharedPortWarning(section_id, sec);
+			syncUpstreamInsecureVisibility(section_id, sec);
+			refreshCertSummary(section_id, sec);
+			setTimeout(function() {
+				syncUpstreamInsecureVisibility(section_id, sec);
+				refreshCertSummary(section_id, sec);
+			}, 0);
 		}
 
 		var origRenderModal = s.renderMoreOptionsModal;
@@ -1371,7 +1208,10 @@ return baseclass.extend({
 		function syncOpenModalCertSelect() {
 			if (!activeModalSectionId)
 				return;
-			var presetEl = s.getUIElement(activeModalSectionId, '_cert_preset');
+			var sec = getActiveModalSection();
+			if (!sec)
+				return;
+			var presetEl = sec.getUIElement(activeModalSectionId, '_cert_preset');
 			if (!presetEl || !presetEl.node || !document.body.contains(presetEl.node))
 				return;
 			var selectNode = presetEl.node.tagName === 'SELECT'
@@ -1382,8 +1222,8 @@ return baseclass.extend({
 
 			var currentVal = typeof presetEl.getValue === 'function' ? presetEl.getValue() : selectNode.value;
 			if (!currentVal) {
-				var paths = getCurrentCertPaths(activeModalSectionId);
-				var matched = findCertByPaths(paths.certPath, paths.keyPath);
+				var sel = getCurrentCertSelection(activeModalSectionId, sec);
+				var matched = findCertByPaths(sel.certPath, sel.keyPath);
 				if (matched)
 					currentVal = makeCertKey(matched.cert_path, matched.key_path);
 			}
@@ -1403,7 +1243,9 @@ return baseclass.extend({
 
 			dom.content(selectNode, optsNodes);
 			selectNode.value = currentVal || '';
-			refreshCertSummaryAndSan(activeModalSectionId);
+			if (sec.map && typeof sec.map.checkDepends === 'function')
+				sec.map.checkDepends();
+			refreshCertSummary(activeModalSectionId, sec);
 		}
 
 		function updateCerts(certsList) {

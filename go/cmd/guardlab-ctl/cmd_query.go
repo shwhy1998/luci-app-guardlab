@@ -74,6 +74,7 @@ type querySiteItem struct {
 	TLS              bool                  `json:"tls"`
 	CertPath         string                `json:"cert_path"`
 	KeyPath          string                `json:"key_path"`
+	ForceHTTPS       bool                  `json:"force_https"`
 	HSTS             bool                  `json:"hsts"`
 	SNIFallback      bool                  `json:"sni_fallback"`
 	Upstream         string                `json:"upstream"`
@@ -232,6 +233,14 @@ func cmdStatus() {
 		}
 	}
 
+	// Count configured rules independently of the applied table and GeoIP cache.
+	geoRulesEnabled := 0
+	for _, rule := range cfg.GeoRules {
+		if rule.Enabled && len(rule.Ports) > 0 && len(rule.Countries) > 0 && (rule.Mode == "allow" || rule.Mode == "block") {
+			geoRulesEnabled++
+		}
+	}
+
 	fwLastErr := state.Firewall.LastError
 	if fwLastErr == "" && stateErr != nil {
 		fwLastErr = stateErr.Error()
@@ -250,6 +259,7 @@ func cmdStatus() {
 		"geo_v4":            geoV4,
 		"geo_v6":            geoV6,
 		"geoip_mode":        cfg.GeoIPMode,
+		"geo_rules_enabled": geoRulesEnabled,
 		"geoip_countries":   queryNonNilStrings(cfg.GeoIPCountries),
 		"geo_v4_active":     tableActive && state.Firewall.GeoV4Active,
 		"geo_v6_active":     tableActive && state.Firewall.GeoV6Active,
@@ -436,7 +446,7 @@ func queryCacheCounts(cacheDir, id string) (int, int, bool) {
 	switch {
 	case strings.HasPrefix(id, "geo_v4_"):
 		return len(v4), 0, true
-	case strings.HasPrefix(id, "geo_v6_"):
+	case strings.HasPrefix(id, "geo_v6_"), id == "feed_spamhaus_dropv6":
 		return 0, len(v6), true
 	default:
 		return len(v4), len(v6), true
@@ -473,40 +483,17 @@ func cmdFeeds() {
 			LastSuccessAt: prev.LastSuccessAt,
 			Error:         prev.Error,
 		}
-		if hasPrev {
-			switch {
-			case prev.OK || prev.Status == "ok":
-				res.OK = true
-				res.Status = "ok"
-				if hasCache {
-					res.V4Count = v4
-					res.V6Count = v6
-				} else {
-					res.V4Count = prev.V4Count
-					res.V6Count = prev.V6Count
-				}
-			case (hasCache && v4+v6 > 0) || prev.Cached || prev.Status == "cached":
-				res.Cached = true
-				res.Status = "cached"
-				if hasCache && v4+v6 > 0 {
-					res.V4Count = v4
-					res.V6Count = v6
-				} else {
-					res.V4Count = prev.V4Count
-					res.V6Count = prev.V6Count
-				}
-			default:
-				res.Status = "unavailable"
-			}
+		if !hasCache || v4+v6 == 0 {
+			res.Status = "unavailable"
 			return res
 		}
-		if hasCache && v4+v6 > 0 {
+		res.V4Count, res.V6Count = v4, v6
+		if hasPrev && (prev.OK || prev.Status == "ok") {
+			res.OK = true
+			res.Status = "ok"
+		} else {
 			res.Cached = true
 			res.Status = "cached"
-			res.V4Count = v4
-			res.V6Count = v6
-		} else {
-			res.Status = "unavailable"
 		}
 		return res
 	}
@@ -530,18 +517,15 @@ func cmdFeeds() {
 		sources = append(sources, buildSource(feeds.CustomFeedID(u), "custom", feeds.SanitizeCustomDisplay(u)))
 	}
 
-	if cfg.GeoIPMode == "allow" || cfg.GeoIPMode == "block" {
-		seenCC := make(map[string]bool, len(cfg.GeoIPCountries))
-		for _, cc := range cfg.GeoIPCountries {
-			low := strings.ToLower(strings.TrimSpace(cc))
-			if len(low) != 2 || seenCC[low] {
-				continue
-			}
-			seenCC[low] = true
-			upper := strings.ToUpper(low)
-			sources = append(sources, buildSource("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper)))
-			sources = append(sources, buildSource("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper)))
+	allGeoCountries := cfg.AllGeoCountries()
+	for _, cc := range allGeoCountries {
+		low := strings.ToLower(strings.TrimSpace(cc))
+		if len(low) != 2 {
+			continue
 		}
+		upper := strings.ToUpper(low)
+		sources = append(sources, buildSource("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper)))
+		sources = append(sources, buildSource("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper)))
 	}
 
 	prevMMDB, hasPrevMMDB := prevByID["mmdb"]
@@ -549,7 +533,7 @@ func cmdFeeds() {
 	mmdbRes := feeds.SourceResult{
 		ID:            "mmdb",
 		Kind:          "mmdb",
-		DisplayName:   "GeoLite2 归属地数据库 (MMDB)",
+		DisplayName:   "Loyalsoldier 归属地库 (MMDB)",
 		LastAttemptAt: prevMMDB.LastAttemptAt,
 		LastSuccessAt: prevMMDB.LastSuccessAt,
 		Error:         prevMMDB.Error,
@@ -646,6 +630,7 @@ func cmdSites() {
 			TLS:              s.TLS,
 			CertPath:         s.CertPath,
 			KeyPath:          s.KeyPath,
+			ForceHTTPS:       s.ForceHTTPS,
 			HSTS:             s.HSTS,
 			SNIFallback:      s.SNIFallback,
 			Upstream:         s.Upstream,

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,7 +362,7 @@ func TestTargetHashDeterminismAndIsolation(t *testing.T) {
 
 	if FirewallTargetHash(cfgA, []string{"eth2", "pppoe-wan"}, []string{"8443", "443"}, "d1") !=
 		FirewallTargetHash(cfgB, []string{"pppoe-wan", "eth2"}, []string{"443", "8443"}, "d1") {
-		t.Fatal("FirewallTargetHash must be order-independent")
+		t.Fatal("FirewallTargetHash must ignore order within interface, allowlist and port sets")
 	}
 
 	// nil vs empty slice equality.
@@ -427,6 +428,69 @@ func TestTargetHashDeterminismAndIsolation(t *testing.T) {
 	}
 	if WatchTargetHash(cfgA, []string{"198.51.100.1", "2001:db8::1"}, true, false) == wBase {
 		t.Fatal("WatchTargetHash must react to fwActive")
+	}
+}
+
+func TestFirewallHashPreservesGeoRulePriority(t *testing.T) {
+	cfg := baseTestConfig()
+	cfg.GeoRules = []config.GeoRuleConfig{
+		{ID: "web", Enabled: true, Mode: "allow", Ports: []string{"tcp/443"}, Countries: []string{"HK", "CN"}},
+		{ID: "fallback", Enabled: true, Mode: "block", Ports: []string{"both/443"}, Countries: []string{"US"}},
+	}
+	first := FirewallTargetHash(cfg, nil, nil, "")
+	slices.Reverse(cfg.GeoRules[0].Countries)
+	if FirewallTargetHash(cfg, nil, nil, "") != first {
+		t.Fatal("country order within a GeoIP rule changed the firewall hash")
+	}
+	slices.Reverse(cfg.GeoRules)
+	if FirewallTargetHash(cfg, nil, nil, "") == first {
+		t.Fatal("reordering overlapping GeoIP rules must invalidate the firewall hash")
+	}
+}
+
+func TestNginxRedirectRenderUpgrade(t *testing.T) {
+	// Hashes captured with the previous renderer for the same config and certs.
+	const oldRedirectHash = "56d714464af57d21ac15f65c0d1555ce65d66eb4843ee71a0f0108cef8b87a9c"
+	f := newFakeEnv(t)
+	for _, tc := range []struct {
+		enabled, tls, force bool
+		previous            string
+	}{
+		{true, true, false, "3272cedba2311cd210cbe32cfd702f1b06ad73f6cf5bdb86e6dd63499460832d"},
+		{true, false, true, "8600eddf7138b25c041d3db2e3505bdb146256825dce4191727e9ebb0a9d99fa"},
+		{false, true, true, "51a2e413cc70718519c5ccb121edcef17465722376924d388614be9b8caf9c38"},
+	} {
+		cfg := baseTestConfig()
+		s := &cfg.Sites[0]
+		s.Enabled, s.TLS, s.ForceHTTPS = tc.enabled, tc.tls, tc.force
+		if got := NginxTargetHash(cfg, f.luci, f.certFP); got != tc.previous {
+			t.Errorf("unaffected site would reload: enabled=%v tls=%v force=%v", tc.enabled, tc.tls, tc.force)
+		}
+	}
+
+	f.cfg.Sites[0].ForceHTTPS = true
+	want := NginxTargetHash(f.cfg, f.luci, f.certFP)
+	if want == oldRedirectHash {
+		t.Fatal("old HTTPS redirect render still considered current")
+	}
+	st := NewRuntimeState()
+	st.Nginx.AppliedHash = oldRedirectHash
+	st.Nginx.TargetHash = oldRedirectHash
+	st.Nginx.AppliedAutoExemptPorts = f.cfg.AutoExemptTCPPorts()
+	if err := SaveState(f.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	opts := ReconcileOptions{Module: ModuleNginx}
+	f.nginxErr = errors.New("reload failed")
+	if rep := f.run(t, opts); rep.OK || rep.State.Nginx.AppliedHash != oldRedirectHash || f.nginxCalls != 1 {
+		t.Fatalf("failed reload must retain the previous hash: %+v", rep)
+	}
+	f.nginxErr = nil
+	if rep := f.run(t, opts); !rep.OK || rep.State.Nginx.AppliedHash != want || f.nginxCalls != 2 {
+		t.Fatalf("ordinary retry did not apply the new redirect: %+v", rep)
+	}
+	if rep := f.run(t, opts); !rep.OK || !resultFor(t, rep, ModuleNginx).Skipped || f.nginxCalls != 2 || f.fwCalls != 0 {
+		t.Fatalf("unchanged config should be stable after successful retry: %+v", rep)
 	}
 }
 
@@ -857,6 +921,76 @@ func TestReadConfigFailureAndInvalidModuleDoNotTouchState(t *testing.T) {
 	}
 	if _, statErr := os.Stat(f.statePath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("state file must not be created/touched on ReadConfig failure, err=%v", statErr)
+	}
+}
+
+func TestConcurrentReconcilePreservesBothWriters(t *testing.T) {
+	wan, cron := newFakeEnv(t), newFakeEnv(t)
+	first, second := wan.deps(), cron.deps()
+	var writer sync.Mutex
+	first.LockReconcile = func() (func(), error) {
+		writer.Lock()
+		return writer.Unlock, nil
+	}
+	// Pause WAN after the firewall snapshot, before the final watch save.
+	// The cron writer must wait here and then load the completed snapshot.
+	reloading := make(chan struct{})
+	waiting := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(waiting) })
+	reload := first.ReloadWatch
+	first.ReloadWatch = func(cfg config.Config, ips []string, verified, active bool) (WatchReloadOutcome, error) {
+		if wan.heldLocks.Load() != 0 {
+			t.Error("watch callback called under a module lock")
+		}
+		close(reloading)
+		<-waiting
+		return reload(cfg, ips, verified, active)
+	}
+	second.LockReconcile = func() (func(), error) {
+		if writer.TryLock() {
+			writer.Unlock()
+			t.Error("WAN released the writer lock before saving watch state")
+		}
+		resume()
+		writer.Lock()
+		return writer.Unlock, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rep, err := Reconcile(ReconcileOptions{Module: ModuleWAN, StatePath: wan.statePath}, first)
+		if err != nil || !rep.OK {
+			t.Errorf("WAN failed: %v %+v", err, rep.Results)
+		}
+	}()
+	select {
+	case <-reloading:
+	case <-done:
+		t.Fatal("WAN did not reload watch")
+	}
+	rep, err := Reconcile(ReconcileOptions{Module: ModuleCron, StatePath: wan.statePath}, second)
+	resume() // Also unblock WAN if the lock callback was unexpectedly skipped.
+	<-done
+	if err != nil || !rep.OK || rep.State.Watch.AppliedHash == "" {
+		t.Fatalf("cron missed the completed WAN state: %v %+v", err, rep)
+	}
+	st, err := LoadState(wan.statePath)
+	if err != nil || !st.Firewall.Active || st.Watch.AppliedHash == "" || !st.Cron.Scheduled {
+		t.Fatalf("lost concurrent state: %v %+v", err, st)
+	}
+}
+
+func TestReconcileLockFailurePrecedesBootRecovery(t *testing.T) {
+	f := newFakeEnv(t)
+	deps := f.deps()
+	lockErr := errors.New("writer lock unavailable")
+	deps.LockReconcile = func() (func(), error) { return nil, lockErr }
+	rep, err := Reconcile(ReconcileOptions{Boot: true, StatePath: f.statePath}, deps)
+	if !errors.Is(err, lockErr) || rep.OK || len(f.order) != 0 {
+		t.Fatalf("expected failure before boot recovery or module changes, err=%v order=%v", err, f.order)
+	}
+	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock failure touched runtime state: %v", err)
 	}
 }
 

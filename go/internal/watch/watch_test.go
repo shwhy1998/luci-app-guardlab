@@ -666,7 +666,7 @@ func TestIPv4MappedNormalizationAcrossWindowAndDedup(t *testing.T) {
 	eng.ProcessEvent(SecEvent{IP: "198.51.100.5", Site: "app", Status: 403, URICat: "probe:env", Probe: 1})
 
 	// Advance past initial 60s activeBanUntil while queue has NOT drained yet;
-	// trigger burst (3600s) via IPv4-mapped form -> coalesces keeping max timeout/expiresAt.
+	// a new burst (3600s) replaces the expired probe intent, including its reason.
 	clk.Advance(61 * time.Second)
 	for i := 0; i < 5; i++ {
 		eng.ProcessEvent(SecEvent{IP: "::ffff:198.51.100.5", Site: "app", Status: 403, URICat: "other"})
@@ -683,6 +683,9 @@ func TestIPv4MappedNormalizationAcrossWindowAndDedup(t *testing.T) {
 		t.Fatalf("expected 1 tracked IP after normalization, got %d", eng.Stats().TrackedIPs)
 	}
 	expectedExp := clk.Now().Unix() + 3600
+	if got := eng.Bans()[0].Reason; got != "burst:403" {
+		t.Fatalf("expired probe reason carried over: %s", got)
+	}
 	if got := eng.Bans()[0].ExpiresAt; got != expectedExp {
 		t.Fatalf("expected coalesced ExpiresAt=%d, got %d", expectedExp, got)
 	}
@@ -837,6 +840,131 @@ func TestClearBanCancelsQueuedAndRacesInFlight(t *testing.T) {
 			t.Fatalf("unexpected ban records: %+v", eng.Bans())
 		}
 	})
+}
+
+func TestWorkerRevalidatesAfterFirewallLock(t *testing.T) {
+	for _, tc := range []struct {
+		change string
+		action string
+	}{
+		{"unban_and_requeue", "ban_cleared"},
+		{"monitor", "ban_skipped"},
+		{"site_monitor", "ban_skipped"},
+		{"site_disabled", "ban_skipped"},
+		{"site_probe_disabled", "ban_skipped"},
+		{"threshold", "ban_skipped"},
+		{"burst_status", "ban_skipped"},
+		{"allowlist", "ban_skipped"},
+		{"wan", "ban_skipped"},
+		{"expired", "ban_skipped"},
+		{"remaining", "ban"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			clk := newTestClock(time.Unix(1000, 0))
+			cfg := testV2Config("active")
+			cfg.Linkage.ProbeThreshold = 1
+			cfg.Linkage.ProbeBanSec = 60
+			ev := SecEvent{IP: "198.51.100.55", Site: "app", Status: 403, Probe: 1}
+			if tc.change == "burst_status" {
+				ev.Probe = 0
+				cfg.Linkage.BurstThreshold = 1
+			}
+
+			// Hold the same lock that protects unban until the worker has
+			// dequeued its intent and is waiting to perform the actual write.
+			var firewall sync.Mutex
+			firewall.Lock()
+			waiting := make(chan struct{})
+			var first sync.Once
+			var writes []banCall
+			eng := NewEngine(cfg, Options{
+				Now: clk.Now,
+				AcquireBanLock: func() func() {
+					first.Do(func() { close(waiting) })
+					firewall.Lock()
+					return firewall.Unlock
+				},
+				BanFunc: func(ip string, timeoutSec int) error {
+					if firewall.TryLock() {
+						firewall.Unlock()
+						t.Error("firewall write outside lock")
+					}
+					writes = append(writes, banCall{ip, timeoutSec})
+					return nil
+				},
+			})
+			eng.ProcessEvent(ev)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				eng.executeOneBan()
+			}()
+			select {
+			case <-waiting:
+			case <-time.After(2 * time.Second):
+				firewall.Unlock()
+				t.Fatal("worker never requested firewall lock")
+			}
+			if !eng.mu.TryLock() {
+				firewall.Unlock()
+				t.Fatal("worker blocks unban IPC while waiting on firewall lock")
+			}
+			eng.mu.Unlock()
+			var wan []netip.Addr
+			switch tc.change {
+			case "unban_and_requeue":
+				eng.ClearBan(ev.IP)
+				eng.ProcessEvent(ev)
+			case "monitor":
+				cfg.Linkage.Mode = "monitor"
+			case "site_monitor":
+				cfg.Sites[0].LinkageMode = "monitor"
+			case "site_disabled":
+				cfg.Sites[0].Enabled = false
+			case "site_probe_disabled":
+				cfg.Sites[0].ProbeBlock = false
+			case "threshold":
+				cfg.Linkage.ProbeThreshold++
+			case "burst_status":
+				cfg.Linkage.BurstStatuses = []int{401}
+			case "allowlist":
+				cfg.Allowlist = []string{"198.51.100.0/24"}
+			case "wan":
+				wan = []netip.Addr{netip.MustParseAddr(ev.IP)}
+			case "expired":
+				clk.Advance(60 * time.Second)
+			case "remaining":
+				clk.Advance(59 * time.Second)
+			}
+			eng.ReloadSnapshot(cfg, wan, true, true)
+			firewall.Unlock()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("worker did not finish after lock release")
+			}
+			if got := eng.Events(1); len(got) != 1 || got[0].Action != tc.action {
+				t.Fatalf("expected %s, got %+v", tc.action, got)
+			}
+			if tc.change == "remaining" {
+				if len(writes) != 1 || writes[0] != (banCall{ev.IP, 1}) || eng.Bans()[0].ExpiresAt != 1060 {
+					t.Fatalf("expected one second left, writes=%v bans=%v", writes, eng.Bans())
+				}
+				return
+			}
+			if st := eng.Stats(); len(writes) != 0 || st.Triggered != 0 || st.BanErrors != 0 {
+				t.Fatalf("stale intent wrote or counted: writes=%v stats=%+v", writes, st)
+			}
+			if tc.change == "unban_and_requeue" {
+				drainNow(t, eng)
+				if len(writes) != 1 || eng.Stats().Triggered != 1 || len(eng.Bans()) != 2 || eng.Bans()[1].Outcome != "unbanned" {
+					t.Fatalf("fresh intent lost: writes=%v bans=%v", writes, eng.Bans())
+				}
+			} else if len(eng.Bans()) != 0 {
+				t.Fatalf("unexpected ban records: %+v", eng.Bans())
+			}
+		})
+	}
 }
 
 func TestBanFuncErrorRecordsFailedAndAllowsRetry(t *testing.T) {

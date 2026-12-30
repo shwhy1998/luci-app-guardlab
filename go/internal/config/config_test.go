@@ -80,7 +80,7 @@ func TestDefaultSiteScopeDefaultsAndSpec(t *testing.T) {
 	if s.ID != "web_app" || s.Enabled || s.ListenPort != 0 || s.AccessScope != "lan_only" {
 		t.Fatalf("unexpected DefaultSite core fields: %+v", s)
 	}
-	if !s.TLS || !s.WebSocket || s.HSTS || s.MaxBodySize != "64m" || s.ReadTimeout != 120 ||
+	if !s.TLS || !s.ForceHTTPS || !s.WebSocket || s.HSTS || s.MaxBodySize != "64m" || s.ReadTimeout != 120 ||
 		!s.SecurityHeaders || s.XFrameOptions != "SAMEORIGIN" || s.UpstreamInsecure ||
 		s.LimitRate != 20 || s.LimitBurst != 60 || s.LimitConn != 30 {
 		t.Errorf("unexpected DefaultSite transport/security fields: %+v", s)
@@ -104,7 +104,7 @@ func TestDefaultSiteScopeDefaultsAndSpec(t *testing.T) {
 	if spec["enabled"] != false || spec["access_scope"] != "lan_only" || spec["listen_port"] != 0 {
 		t.Errorf("unexpected top-level SiteDefaultsSpec: %+v", spec)
 	}
-	if spec["tls"] != true || spec["websocket"] != true || spec["hsts"] != false ||
+	if spec["tls"] != true || spec["force_https"] != true || spec["websocket"] != true || spec["hsts"] != false ||
 		spec["max_body_size"] != "64m" || spec["read_timeout"] != 120 ||
 		spec["security_headers"] != true || spec["x_frame_options"] != "SAMEORIGIN" ||
 		spec["upstream_insecure"] != false {
@@ -199,6 +199,107 @@ config guardlab 'main'
 	}
 	if len(cfg.GeoIPCountries) != 0 {
 		t.Fatalf("expected empty geoip_countries when none configured in main section, got %v", cfg.GeoIPCountries)
+	}
+}
+
+func TestParseUCIGeoRequiredFields(t *testing.T) {
+	const main = "config guardlab 'main'\n"
+	for _, tc := range []struct{ body, section, field string }{
+		{"option geoip_mode 'allow'\n", "main", "geoip_countries"},
+		{"option geoip_mode 'block'\nconfig geo_rule 'web'\nlist ports 'tcp/443'\nlist countries 'US'\n", "main", "geoip_countries"},
+		{"config geo_rule 'vpn'\nlist countries 'CN'\n", "vpn", "ports"},
+		{"config geo_rule 'web'\noption enabled '1'\noption mode 'block'\nlist ports 'tcp/443'\nconfig site 'app'\n", "web", "countries"},
+	} {
+		_, err := ParseUCI(strings.NewReader(main + tc.body))
+		assertConfigError(t, err, ErrMissingRequired, tc.section, tc.field)
+	}
+}
+
+func TestParseUCIGeoRuleCountries(t *testing.T) {
+	const body = `
+	list geoip_countries 'us'
+	list geoip_countries 'US'
+	list geoip_countries 'jp'
+config geo_rule 'vpn'
+	option enabled '1'
+	list ports 'UDP/500'
+	list countries 'cn'
+	list countries 'CN'
+	list countries 'jP'
+config geo_rule 'web'
+	option mode 'block'
+	list ports 'tcp/443'
+	list countries 'JP'
+	list countries 'hk'
+config geo_rule 'unused'
+	list countries 'DE'
+	option enabled '0'
+config geo_rule 'draft'
+	option enabled '0'
+`
+	for _, mode := range []string{"off", "allow", "block"} {
+		cfg, err := ParseUCI(strings.NewReader("config guardlab 'main'\noption geoip_mode '" + mode + "'\n" + body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.GeoRules) != 4 || !cfg.GeoRules[0].Enabled || cfg.GeoRules[0].Mode != "allow" ||
+			!reflect.DeepEqual(cfg.GeoRules[0].Ports, []string{"udp/500"}) || cfg.GeoRules[3].Enabled {
+			t.Fatalf("unexpected rules: %+v", cfg.GeoRules)
+		}
+		if !reflect.DeepEqual(cfg.GeoIPCountries, []string{"US", "JP"}) ||
+			!reflect.DeepEqual(cfg.GeoRules[0].Countries, []string{"CN", "JP"}) ||
+			!reflect.DeepEqual(cfg.GeoRules[1].Countries, []string{"JP", "HK"}) {
+			t.Fatalf("unexpected country lists: %v %+v", cfg.GeoIPCountries, cfg.GeoRules)
+		}
+		want := []string{"US", "JP", "CN", "HK"}
+		if mode == "off" {
+			want = []string{"CN", "JP", "HK"}
+		}
+		if got := cfg.AllGeoCountries(); !reflect.DeepEqual(got, want) {
+			t.Errorf("mode=%s: AllGeoCountries()=%v, want %v", mode, got, want)
+		}
+	}
+}
+
+func TestParseUCICustomFeedURLs(t *testing.T) {
+	const main = "config guardlab 'main'\n"
+	for _, raw := range []string{
+		"https://user:pass@feeds.example.test:8443/block?token=abc%2B123&mode=1#fragment",
+		"http://[2001:db8::1]:8080/list",
+	} {
+		cfg, err := ParseUCI(strings.NewReader(main + "list custom_feeds '" + raw + "'\n"))
+		if err != nil || !reflect.DeepEqual(cfg.CustomFeeds, []string{raw}) {
+			t.Errorf("valid feed URL not preserved, err=%v", err)
+		}
+	}
+	const suffix = "://User:PaSs@Feeds.example.test:8443/Path%2fCase?Sig=Ab%2BC%2b&key=VALUE#Frag"
+	for _, scheme := range []string{"HTTP", "HTTPS", "hTtPs"} {
+		cfg, err := ParseUCI(strings.NewReader(main + "list custom_feeds '" + scheme + suffix + "'\n"))
+		if err != nil || !reflect.DeepEqual(cfg.CustomFeeds, []string{strings.ToLower(scheme) + suffix}) {
+			t.Errorf("expected only the %s scheme to be lowercased, err=%v", scheme, err)
+		}
+	}
+	for _, raw := range []string{
+		"", "file:///tmp/secret", "ftp://private:secret@feeds.example.test/?token=secret",
+		"//feeds.example.test", "https:///secret", "https://:8443/secret", "http:secret",
+		"https://feeds.example.test:0", "https://feeds.example.test:65536",
+		"https://private:secret@feeds.example.test:bad/secret?token=secret",
+		"https://feeds.example.test/a b", "https://feeds.example.test/%zz", "https://feeds.example.test/?token=secret%zz",
+	} {
+		_, err := ParseUCI(strings.NewReader(main + "list custom_feeds '" + raw + "'\n"))
+		assertConfigError(t, err, ErrInvalidValue, "main", "custom_feeds")
+		for _, sensitive := range []string{"secret", "private", "feeds.example.test", "token=", "://", "%zz"} {
+			if strings.Contains(err.Error(), sensitive) {
+				t.Fatal("custom feed validation leaked part of a URL")
+			}
+		}
+	}
+}
+
+func TestParseUCIForceHTTPS(t *testing.T) {
+	cfg, err := ParseUCI(strings.NewReader("config guardlab 'main'\nconfig site 'default'\nconfig site 'plain'\noption force_https '0'\n"))
+	if err != nil || len(cfg.Sites) != 2 || !cfg.Sites[0].ForceHTTPS || cfg.Sites[1].ForceHTTPS {
+		t.Fatalf("expected force_https on by default and explicitly disabled, err=%v", err)
 	}
 }
 

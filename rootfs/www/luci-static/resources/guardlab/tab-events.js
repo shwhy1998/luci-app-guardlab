@@ -6,17 +6,17 @@
 
 var SOURCE_LABELS = {
 	scan: '防扫描',
-	nginx: 'Nginx 联动',
+	nginx: '反代联动',
 	manual: '手动封禁',
 	unknown: '未知'
 };
 
 var REASON_LABELS = {
-	probe: '敏感探测',
-	burst: '异常突发',
+	probe: '敏感路径探测',
+	burst: '高频异常请求',
 	manual: '手动封禁',
 	scan: '端口扫描',
-	nginx: 'Nginx 联动',
+	nginx: '反代联动',
 	block: '永久黑名单',
 	dynamic: '动态封禁',
 	feed: '威胁情报',
@@ -29,21 +29,23 @@ var OUTCOME_LABELS = {
 	monitor_only: '仅观察',
 	exempted: '已豁免',
 	exempt: '已豁免',
-	failed: '执行失败',
-	ban_failed: '执行失败',
-	error: '执行失败',
+	failed: '失败',
+	ban_failed: '失败',
+	error: '失败',
 	unbanned: '已解除',
 	unban: '已解除'
 };
 
 var LOG_SOURCE_NAMES = {
-	nft: 'nftables 内核计数',
-	syslog: '系统日志采样',
-	watch: 'watch 内存事件',
-	firewall: '系统日志采样',
-	nginx: 'watch 内存事件',
-	linkage: '联动记录'
+	nft: '防火墙统计',
+	syslog: '防火墙拦截',
+	watch: '反代联动',
+	firewall: '防火墙拦截',
+	nginx: '反代联动',
+	linkage: '反代联动'
 };
+
+var SUBTABS = { bans: 1, linkage: 1, logs: 1 };
 
 function firstNonEmpty() {
 	for (var i = 0; i < arguments.length; i++) {
@@ -54,8 +56,20 @@ function firstNonEmpty() {
 	return '';
 }
 
-function nowText() {
-	return api.fmtEpoch(Math.floor(Date.now() / 1000));
+function getSavedSubTab() {
+	try {
+		var t = window.sessionStorage.getItem('guardlab.events_subtab');
+		return (t && SUBTABS[t]) ? t : 'bans';
+	} catch (e) {
+		return 'bans';
+	}
+}
+
+function setSavedSubTab(tab) {
+	if (!tab || !SUBTABS[tab]) return;
+	try {
+		window.sessionStorage.setItem('guardlab.events_subtab', tab);
+	} catch (e) {}
 }
 
 function normalizeBanSources(item) {
@@ -77,21 +91,16 @@ function normalizeBanSources(item) {
 	return list.length ? list : [ 'unknown' ];
 }
 
-function renderSourceBadges(item) {
-	var sources = normalizeBanSources(item);
-	var nodes = [];
-	sources.forEach(function(src, idx) {
-		if (idx > 0)
-			nodes.push(document.createTextNode(' '));
-		nodes.push(E('span', { 'class': 'label' }, SOURCE_LABELS[src] || src || '未知'));
-	});
-	return E('div', { style: 'display:flex;flex-wrap:wrap;gap:4px;align-items:center;' }, nodes);
+function renderSourceText(item) {
+	return normalizeBanSources(item).map(function(src) {
+		return SOURCE_LABELS[src] || src || '未知';
+	}).join(' / ');
 }
 
 function formatSitePort(site, port) {
 	var s = firstNonEmpty(site);
 	if (!s || s === '__fallback__')
-		return port ? ('兜底端口:' + port) : '';
+		return port ? ('端口 ' + port) : '';
 	return port ? (s + ':' + port) : s;
 }
 
@@ -164,14 +173,6 @@ function outcomeKey(rec) {
 	return raw || 'unknown';
 }
 
-function sanitizeUriCat(ev) {
-	var raw = firstNonEmpty(ev && ev.uri_cat, ev && ev.uri, '/');
-	var qIdx = raw.indexOf('?');
-	if (qIdx !== -1)
-		raw = raw.slice(0, qIdx);
-	return raw.replace(/[\x00-\x1f\x7f]/g, '') || '/';
-}
-
 function normalizeErrorList(errors) {
 	var out = [];
 	if (!errors)
@@ -226,226 +227,40 @@ function renderAlert(box, level, title, messages) {
 	dom.content(box, nodes);
 }
 
-function copyTextToClipboard(text) {
-	if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
-		return navigator.clipboard.writeText(text);
-	}
-	return new Promise(function(resolve, reject) {
-		var prevFocus = document.activeElement;
-		var prevScrollX = window.pageXOffset || 0;
-		var prevScrollY = window.pageYOffset || 0;
-		var helper = document.createElement('textarea');
-		helper.value = text;
-		helper.setAttribute('readonly', 'readonly');
-		helper.style.position = 'fixed';
-		helper.style.top = '-9999px';
-		helper.style.left = '-9999px';
-		document.body.appendChild(helper);
-		helper.focus();
-		helper.select();
-		var ok = false;
-		try {
-			ok = document.execCommand('copy');
-		} catch (e) {
-			ok = false;
-		}
-		document.body.removeChild(helper);
-		window.scrollTo(prevScrollX, prevScrollY);
-		if (prevFocus && typeof prevFocus.focus === 'function') {
-			try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
-		}
-		if (ok) resolve();
-		else reject(new Error('浏览器拒绝剪贴板写入'));
-	});
-}
-
 function formatPermanentBanError(res) {
 	var code = firstNonEmpty(res && res.error_code, res && res.code, res && res.error).toUpperCase();
 	var base = api.translateError(res, '永久拉黑失败');
 	if (code === 'UNCOMMITTED_UCI_CHANGES')
-		return base + '（请先前往“反向代理”或“入站防护”提交或重置草稿后再试）';
+		return base + '（请先保存或重置未提交的配置修改）';
 	if (code === 'CONFLICT_ALLOWLIST')
-		return base + '（请先前往“入站防护 → 黑白名单”移除白名单冲突项）';
+		return base + '（该 IP 在永久白名单中，请先在“入站防护 → 黑白名单”移除）';
 	if (code === 'PROTECTED_ADDRESS')
-		return base + '（保护地址不可加入永久黑名单）';
+		return base + '（内网或保留地址不可加入永久黑名单）';
 	return base;
 }
 
-function formatLogsOutput(res, source) {
-	res = res || {};
-	var lines = [];
-	var includeNft = (source === 'all' || source === 'nft');
-	var includeSyslog = (source === 'all' || source === 'syslog');
-	var includeWatch = (source === 'all' || source === 'watch');
-
-	var ret = (res.retention && typeof res.retention === 'object') ? res.retention : {};
-
-	var nftData = res.counters_summary || res.nft_counters || res.counters || null;
-	var nftCount = 0;
-	if (includeNft) {
-		var nftScope = firstNonEmpty(ret.nft, '自上次防火墙规则应用起的内核实时累计');
-		lines.push('=== nftables 内核计数（' + nftScope + '） ===');
-		if (Array.isArray(nftData)) {
-			if (!nftData.length) {
-				lines.push('暂无内核计数数据。');
-			} else {
-				nftCount = nftData.length;
-				nftData.forEach(function(row) {
-					if (typeof row === 'string') {
-						lines.push(row);
-					} else if (row && typeof row === 'object') {
-						var label = firstNonEmpty(row.label, row.name, row.rule, row.chain, 'rule');
-						var pkts = api.fmtNum(row.packets != null ? row.packets : row.count);
-						var bytes = row.bytes != null ? (' / ' + api.fmtBytes(row.bytes)) : '';
-						lines.push('  ' + label + ' | ' + pkts + ' 包' + bytes);
-					}
-				});
-			}
-		} else if (nftData && typeof nftData === 'object') {
-			var since = nftData.counters_since ? api.fmtTime(nftData.counters_since) : '未知';
-			var totalPkts = nftData.total_dropped_packets != null ? api.fmtNum(nftData.total_dropped_packets) : '未知';
-			var totalBytes = nftData.total_dropped_bytes != null ? api.fmtBytes(nftData.total_dropped_bytes) : '未知';
-			lines.push('统计起点：' + since + ' | 总丢弃：' + totalPkts + ' 包（' + totalBytes + '）');
-			var metricPairs = [
-				[ '威胁情报', nftData.feed_packets, nftData.feed_bytes ],
-				[ '地区过滤', nftData.geo_packets, nftData.geo_bytes ],
-				[ '防扫描拦截', nftData.scan_packets, nftData.scan_bytes ],
-				[ '动态封禁', nftData.dynamic_packets, nftData.dynamic_bytes ],
-				[ 'Nginx 联动', nftData.nginx_packets, nftData.nginx_bytes ],
-				[ '永久黑名单', nftData.block_packets, nftData.block_bytes ]
-			];
-			metricPairs.forEach(function(p) {
-				if (p[1] != null || p[2] != null) {
-					nftCount++;
-					var bPart = p[2] != null ? (' / ' + api.fmtBytes(p[2])) : '';
-					lines.push('  ' + p[0] + ' | ' + api.fmtNum(p[1]) + ' 包' + bPart);
-				}
-			});
-			if (nftCount === 0 && nftData.total_dropped_packets == null)
-				lines.push('暂无内核计数明细。');
-		} else {
-			lines.push('暂无内核计数数据。');
-		}
-	}
-
-	var syslogData = res.syslog_events || res.firewall_logs || res.syslog || null;
-	var syslogCount = 0;
-	if (includeSyslog) {
-		if (lines.length) lines.push('');
-		var sysScope = firstNonEmpty(ret.syslog, '内核日志环缓冲区限速采样，非内核全量丢包计数');
-		lines.push('=== 系统日志采样（限速采样 · ' + sysScope + '） ===');
-		if (Array.isArray(syslogData)) {
-			syslogCount = syslogData.length;
-			if (!syslogData.length) {
-				lines.push('暂无系统日志采样记录。');
-			} else {
-				syslogData.forEach(function(ev) {
-					if (typeof ev === 'string') {
-						lines.push(ev);
-					} else if (ev && typeof ev === 'object') {
-						var bits = [
-							'[' + (ev.time ? api.fmtTime(ev.time) : '-') + ']',
-							firstNonEmpty(ev.reason && (REASON_LABELS[ev.reason] || ev.reason), ev.tag, '采样'),
-							firstNonEmpty(ev.ip, ev.src, '-')
-						];
-						if (ev.country) bits.push('(' + ev.country + ')');
-						if (ev.proto || ev.port || ev.dpt)
-							bits.push(firstNonEmpty(ev.proto, '-') + '/' + firstNonEmpty(ev.port, ev.dpt, '-'));
-						if (ev.message) bits.push(ev.message);
-						lines.push(bits.join(' '));
-					}
-				});
-			}
-		} else if (syslogData && typeof syslogData === 'object') {
-			var evList = Array.isArray(syslogData.events) ? syslogData.events :
-				(Array.isArray(syslogData.lines) ? syslogData.lines : null);
-			var sampledTotal = syslogData.total_events != null ? syslogData.total_events : (evList ? evList.length : 0);
-			var uniq = syslogData.unique_ips != null ? syslogData.unique_ips : 0;
-			lines.push('采样条数：' + api.fmtNum(sampledTotal) + ' | 独立 IP：' + api.fmtNum(uniq) + '（仅代表限速采样日志）');
-			if (evList && evList.length) {
-				syslogCount = evList.length;
-				evList.forEach(function(ev) {
-					lines.push(typeof ev === 'string' ? ev : JSON.stringify(ev));
-				});
-			} else {
-				var byReason = Array.isArray(syslogData.by_reason) ? syslogData.by_reason : [];
-				var byCountry = Array.isArray(syslogData.by_country) ? syslogData.by_country : [];
-				var byPort = Array.isArray(syslogData.by_port) ? syslogData.by_port : [];
-				if (!byReason.length && !byCountry.length && !byPort.length) {
-					lines.push('暂无系统日志采样记录。');
-				} else {
-					if (byReason.length) {
-						lines.push('[按规则采样]');
-						byReason.forEach(function(r) {
-							syslogCount++;
-							lines.push('  ' + (REASON_LABELS[r.reason] || r.reason || '未知') +
-								' | 采样 ' + api.fmtNum(r.count) +
-								' | 独立 IP ' + api.fmtNum(r.unique_ips) +
-								' | 最近 ' + (r.last_time ? api.fmtTime(r.last_time) : '-'));
-						});
-					}
-					if (byCountry.length) {
-						lines.push('[按地区 Top]');
-						byCountry.forEach(function(c) {
-							syslogCount++;
-							lines.push('  ' + (c.country || '未知') +
-								' | 采样 ' + api.fmtNum(c.count) +
-								' | 独立 IP ' + api.fmtNum(c.unique_ips) +
-								' | 最近 ' + (c.last_time ? api.fmtTime(c.last_time) : '-'));
-						});
-					}
-					if (byPort.length) {
-						lines.push('[按端口 Top]');
-						byPort.forEach(function(p) {
-							syslogCount++;
-							lines.push('  ' + (p.proto || '-') + '/' + (p.port || '-') +
-								' | 采样 ' + api.fmtNum(p.count) +
-								' | 独立 IP ' + api.fmtNum(p.unique_ips) +
-								' | 最近 ' + (p.last_time ? api.fmtTime(p.last_time) : '-'));
-						});
-					}
-				}
-			}
-		} else {
-			lines.push('暂无系统日志采样记录。');
-		}
-	}
-
-	var watchEvents = Array.isArray(res.watch_events) ? res.watch_events :
-		(Array.isArray(res.nginx_events) ? res.nginx_events : []);
-	var watchCount = watchEvents.length;
-	if (includeWatch) {
-		if (lines.length) lines.push('');
-		var watchScope = firstNonEmpty(ret.watch, 'watch 内存环形缓冲区，仅保留脱敏 uri_cat，不含查询参数或凭据');
-		lines.push('=== watch 内存事件（' + watchCount + ' 条 · ' + watchScope + '） ===');
-		if (!watchEvents.length) {
-			lines.push('暂无 watch 内存事件。');
-		} else {
-			watchEvents.forEach(function(ev) {
-				if (!ev || typeof ev !== 'object') return;
-				var hostPart = formatSitePort(ev.site || ev.host, ev.port) || '未知站点';
-				var bits = [
-					'[' + (ev.time ? api.fmtTime(ev.time) : '-') + ']',
-					ev.ip || '-',
-					hostPart,
-					ev.status != null ? ev.status : 0,
-					(ev.method || '-') + ' ' + sanitizeUriCat(ev)
-				];
-				if (ev.probe) bits.push('probe=1');
-				if (ev.limit) bits.push('limit=' + ev.limit);
-				if (ev.action) bits.push('action=' + ev.action);
-				if (ev.reason) bits.push('reason=' + (REASON_LABELS[ev.reason] || ev.reason));
-				lines.push(bits.join(' '));
-			});
-		}
-	}
-
-	return {
-		lines: lines,
-		nftCount: nftCount,
-		syslogCount: syslogCount,
-		watchCount: watchCount
-	};
+function buildTopSection(title, colLabel, rows, formatKey, monoKey) {
+	if (!Array.isArray(rows) || !rows.length)
+		return null;
+	var trs = rows.map(function(row) {
+		return E('tr', { 'class': 'tr' }, [
+			E('td', { 'class': 'td', style: monoKey ? (api.MONO_STYLE + api.WRAP_STYLE) : api.WRAP_STYLE }, formatKey(row)),
+			E('td', { 'class': 'td', style: api.MONO_STYLE }, api.fmtNum(row.count)),
+			E('td', { 'class': 'td', style: api.MONO_STYLE }, api.fmtNum(row.unique_ips)),
+			E('td', { 'class': 'td', style: api.MONO_STYLE + 'white-space:nowrap;' }, row.last_time ? (/^\d{2}-\d{2}\s/.test(String(row.last_time)) ? String(row.last_time) : api.fmtTime(row.last_time)) : '—')
+		]);
+	});
+	return E('div', { style: 'margin-bottom:14px;' }, [
+		E('h4', { style: 'margin:0 0 6px 0;' }, title),
+		E('table', { 'class': 'table' }, [
+			E('tr', { 'class': 'tr table-titles' }, [
+				E('th', { 'class': 'th' }, colLabel),
+				E('th', { 'class': 'th' }, '拦截次数'),
+				E('th', { 'class': 'th' }, '独立 IP'),
+				E('th', { 'class': 'th' }, '最近时间')
+			])
+		].concat(trs))
+	]);
 }
 
 return baseclass.extend({
@@ -454,112 +269,64 @@ return baseclass.extend({
 		var onStatusRefresh = typeof opts.onStatusRefresh === 'function' ? opts.onStatusRefresh : function() {};
 
 		var reqGuard = api.createReqGuard();
-		var activeSubTab = 'bans';
+		var activeSubTab = getSavedSubTab();
 		var externalPaused = false;
-		var manualPaused = {
-			linkage: false,
-			logs: false
-		};
 
 		// ============================================================
-		// Sub-tab switch bar (native LuCI buttons, zero ui.tabs pitfalls)
+		// Native LuCI secondary tab bar (matches 入站防护)
 		// ============================================================
 		var subTabSpecs = [
-			{ id: 'bans', title: '活跃封禁' },
-			{ id: 'linkage', title: '联动记录' },
+			{ id: 'bans', title: '当前封禁' },
+			{ id: 'linkage', title: '反代联动' },
 			{ id: 'logs', title: '拦截日志' }
 		];
-		var subTabBtns = {};
+		var subTabItems = {};
 		var subTabPanes = {};
 
-		var subTabBar = E('div', {
-			role: 'tablist',
-			style: 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;'
-		}, subTabSpecs.map(function(spec) {
-			var btn = E('button', {
-				type: 'button',
-				role: 'tab',
-				'aria-selected': spec.id === activeSubTab ? 'true' : 'false',
-				'class': spec.id === activeSubTab ? 'cbi-button cbi-button-action' : 'cbi-button cbi-button-neutral',
-				click: function() { switchSubTab(spec.id); }
-			}, spec.title);
-			subTabBtns[spec.id] = btn;
-			return btn;
+		var subTabMenu = E('ul', { 'class': 'cbi-tabmenu' }, subTabSpecs.map(function(spec) {
+			var li = E('li', {
+				'class': spec.id === activeSubTab ? 'cbi-tab' : 'cbi-tab-disabled',
+				'data-tab': spec.id
+			}, [
+				E('a', {
+					href: '#',
+					click: function(ev) {
+						ev.preventDefault();
+						switchSubTab(spec.id);
+					}
+				}, spec.title)
+			]);
+			subTabItems[spec.id] = li;
+			return li;
 		}));
 
 		// ============================================================
-		// 1. 活跃封禁 (bans)
+		// 1. 当前封禁 (bans)
 		// ============================================================
 		var bansState = {
 			search: '',
 			source: 'all',
-			site: '',
-			sort: 'expires',
-			order: 'desc',
 			page: 1,
 			pageSize: 20,
-			busyAction: false,
-			lastFetchedAt: ''
+			busyAction: false
 		};
 		var bansFilterTimer = null;
-
-		var banIpInput = E('input', {
-			type: 'text',
-			'class': 'cbi-input-text',
-			placeholder: '输入 IPv4 或 IPv6',
-			style: 'min-width:190px;'
-		});
-		var banDurationSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { value: '600' }, '10 分钟'),
-			E('option', { value: '3600', selected: 'selected' }, '1 小时'),
-			E('option', { value: '21600' }, '6 小时'),
-			E('option', { value: '86400' }, '24 小时'),
-			E('option', { value: '604800' }, '7 天')
-		]);
-		var banBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-apply',
-			click: handleManualBan
-		}, '手动临时封禁');
 
 		var searchInput = E('input', {
 			type: 'text',
 			'class': 'cbi-input-text',
-			placeholder: '搜索 IP / CIDR',
-			style: 'min-width:160px;'
+			placeholder: '搜索 IP',
+			style: 'width:180px;'
 		});
-		var sourceSelect = E('select', { 'class': 'cbi-input-select' }, [
+		var sourceSelect = E('select', { 'class': 'cbi-input-select', style: 'width:auto;' }, [
 			E('option', { value: 'all', selected: 'selected' }, '全部来源'),
 			E('option', { value: 'scan' }, '防扫描'),
-			E('option', { value: 'nginx' }, 'Nginx 联动'),
-			E('option', { value: 'manual' }, '手动封禁'),
-			E('option', { value: 'unknown' }, '未知来源')
+			E('option', { value: 'nginx' }, '反代联动')
 		]);
-		var siteInput = E('input', {
-			type: 'text',
-			'class': 'cbi-input-text',
-			placeholder: '过滤站点（如 app.example.test）',
-			style: 'min-width:180px;'
-		});
-		var sortSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { value: 'expires', selected: 'selected' }, '按剩余时长'),
-			E('option', { value: 'ip' }, '按 IP'),
-			E('option', { value: 'source' }, '按来源')
-		]);
-		var orderSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { value: 'desc', selected: 'selected' }, '降序'),
-			E('option', { value: 'asc' }, '升序')
-		]);
-		var bansRefreshBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() { fetchBans(); }
-		}, '刷新');
 
 		var bansErrorBox = E('div', { 'class': 'alert-message danger', style: 'display:none;margin-bottom:10px;' });
 		var bansWarnBox = E('div', { 'class': 'alert-message warning', style: 'display:none;margin-bottom:10px;' });
-		var bansMetaBox = E('div', { 'class': 'cbi-section-descr', style: api.MONO_STYLE + 'margin-bottom:8px;' }, '正在读取活跃封禁列表…');
-		var bansTableBox = E('div');
+		var bansTableBox = E('div', {}, [ E('p', { 'class': 'cbi-section-descr' }, '正在加载…') ]);
 
 		function scheduleFilterFetch(immediate) {
 			if (bansFilterTimer) {
@@ -568,9 +335,6 @@ return baseclass.extend({
 			}
 			bansState.search = searchInput.value.trim();
 			bansState.source = sourceSelect.value || 'all';
-			bansState.site = siteInput.value.trim();
-			bansState.sort = sortSelect.value || 'expires';
-			bansState.order = orderSelect.value || 'desc';
 			bansState.page = 1;
 			if (immediate) {
 				fetchBans();
@@ -586,47 +350,14 @@ return baseclass.extend({
 		searchInput.addEventListener('keydown', function(ev) {
 			if (ev.key === 'Enter') { ev.preventDefault(); scheduleFilterFetch(true); }
 		});
-		siteInput.addEventListener('input', function() { scheduleFilterFetch(false); });
-		siteInput.addEventListener('keydown', function(ev) {
-			if (ev.key === 'Enter') { ev.preventDefault(); scheduleFilterFetch(true); }
-		});
 		sourceSelect.addEventListener('change', function() { scheduleFilterFetch(true); });
-		sortSelect.addEventListener('change', function() { scheduleFilterFetch(true); });
-		orderSelect.addEventListener('change', function() { scheduleFilterFetch(true); });
-
-		function handleManualBan() {
-			var ip = banIpInput.value.trim();
-			var timeout = Number(banDurationSelect.value || 3600);
-			if (!api.isValidIP(ip)) {
-				ui.addNotification(null, E('p', '请输入合法的 IPv4 或 IPv6 地址。'), 'danger');
-				return;
-			}
-			banBtn.disabled = true;
-			api.callBan(ip, timeout).then(function(res) {
-				if (res && res.ok) {
-					banIpInput.value = '';
-					var warnMsg = res.warning ? ('（' + api.translateError(res.warning, res.warning) + '）') : '';
-					ui.addNotification(null, E('p', '已临时封禁 ' + ip + warnMsg), res.warning ? 'warning' : 'info');
-					fetchBans();
-					onStatusRefresh();
-					return;
-				}
-				ui.addNotification(null, E('p', '封禁失败：' + api.translateError(res, '未知错误')), 'danger');
-			}).catch(function(err) {
-				ui.addNotification(null, E('p', '封禁异常：' + api.translateError(err, String(err))), 'danger');
-			}).finally(function() {
-				banBtn.disabled = false;
-			});
-		}
 
 		function openPermanentBanModal(ip) {
 			var busyModal = false;
 			var cancelBtn = E('button', {
 				type: 'button',
 				'class': 'cbi-button cbi-button-neutral',
-				click: function() {
-					if (!busyModal) ui.hideModal();
-				}
+				click: function() { if (!busyModal) ui.hideModal(); }
 			}, '取消');
 			var confirmBtn = E('button', {
 				type: 'button',
@@ -643,13 +374,13 @@ return baseclass.extend({
 						if (res && res.ok) {
 							if (res.saved_not_applied) {
 								ui.addNotification(null, E('p',
-									'已将 ' + ip + ' 写入并提交 GuardLab 永久黑名单配置，但防火墙尚未完成应用（saved_not_applied）：' +
-									(res.warning ? api.translateError(res.warning, res.warning) : '请前往“概览”或“入站防护”手动重新应用规则。')),
+									'已将 ' + ip + ' 加入永久黑名单，但规则暂未应用：' +
+									(res.warning ? api.translateError(res.warning, res.warning) : '请到“概览”重新应用规则。')),
 									'warning');
 							} else if (res.warning) {
 								ui.addNotification(null, E('p', '已将 ' + ip + ' 加入永久黑名单：' + api.translateError(res.warning, res.warning)), 'warning');
 							} else {
-								ui.addNotification(null, E('p', '已将 ' + ip + ' 加入永久黑名单并应用生效。'), 'info');
+								ui.addNotification(null, E('p', '已将 ' + ip + ' 加入永久黑名单并生效。'), 'info');
 							}
 							fetchBans();
 							onStatusRefresh();
@@ -665,10 +396,10 @@ return baseclass.extend({
 
 			ui.showModal('确认永久拉黑', [
 				E('p', {}, [
-					'目标 IP：',
-					E('strong', { style: api.MONO_STYLE + api.WRAP_STYLE }, ip)
+					'将把 ',
+					E('strong', { style: api.MONO_STYLE + api.WRAP_STYLE }, ip),
+					' 加入永久黑名单并立即生效。'
 				]),
-				E('p', { style: api.WRAP_STYLE }, '将把 ' + ip + ' 加入永久黑名单，写入并提交 GuardLab 配置；若存在未提交草稿将拒绝操作。'),
 				E('div', { 'class': 'right' }, [
 					cancelBtn,
 					document.createTextNode(' '),
@@ -680,11 +411,10 @@ return baseclass.extend({
 		function renderBansResponse(res) {
 			if (!res || typeof res !== 'object' || !res.ok || res.kernel_error) {
 				var errMsg = (res && res.kernel_error)
-					? ('内核封禁集合读取失败：' + api.translateError(res.kernel_error, String(res.kernel_error)))
-					: ('活跃封禁列表读取失败：' + api.translateError(res, '未知错误'));
-				renderAlert(bansErrorBox, 'danger', '无法读取活跃封禁列表', [ errMsg ]);
+					? ('防火墙封禁列表读取失败：' + api.translateError(res.kernel_error, String(res.kernel_error)))
+					: ('读取失败：' + api.translateError(res, '未知错误'));
+				renderAlert(bansErrorBox, 'danger', null, [ errMsg ]);
 				renderAlert(bansWarnBox, 'warning', null, []);
-				bansMetaBox.textContent = '读取失败（' + nowText() + '）';
 				dom.content(bansTableBox, []);
 				return;
 			}
@@ -693,15 +423,15 @@ return baseclass.extend({
 
 			var warnings = [];
 			if (res.mmdb_error)
-				warnings.push('归属地数据库查询异常：' + api.translateError(res.mmdb_error, String(res.mmdb_error)));
+				warnings.push('归属地查询异常：' + api.translateError(res.mmdb_error, String(res.mmdb_error)));
 			if (res.watch_error)
-				warnings.push('联动记录元数据查询异常：' + api.translateError(res.watch_error, String(res.watch_error)));
+				warnings.push('联动信息查询异常：' + api.translateError(res.watch_error, String(res.watch_error)));
 			if (Array.isArray(res.warnings)) {
 				res.warnings.forEach(function(w) {
 					if (w) warnings.push(api.translateError(w, String(w)));
 				});
 			}
-			renderAlert(bansWarnBox, 'warning', warnings.length ? '部分辅助数据读取异常' : null, warnings);
+			renderAlert(bansWarnBox, 'warning', null, warnings);
 
 			var items = Array.isArray(res.items) ? res.items :
 				(Array.isArray(res.bans) ? res.bans :
@@ -721,13 +451,10 @@ return baseclass.extend({
 			if (bansState.page > totalPages)
 				bansState.page = totalPages;
 
-			bansState.lastFetchedAt = nowText();
-			bansMetaBox.textContent = '共 ' + api.fmtNum(total) + ' 条活跃封禁 · 第 ' + bansState.page + ' / ' + totalPages + ' 页 · 最近刷新：' + bansState.lastFetchedAt;
-
 			if (!items.length) {
-				var emptyText = (bansState.search || bansState.source !== 'all' || bansState.site)
-					? '当前筛选条件下无活跃封禁记录（共 0 条）。'
-					: '当前无活跃封禁记录（共 0 条）。';
+				var emptyText = (bansState.search || bansState.source !== 'all')
+					? '当前筛选条件下没有封禁记录。'
+					: '当前没有生效中的临时封禁。';
 				dom.content(bansTableBox, [ E('p', { 'class': 'cbi-section-descr' }, emptyText) ]);
 				return;
 			}
@@ -773,7 +500,7 @@ return baseclass.extend({
 				return E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', style: api.MONO_STYLE + api.WRAP_STYLE }, ip || '—'),
 					E('td', { 'class': 'td' }, firstNonEmpty(item.country, item.region, '未知')),
-					E('td', { 'class': 'td' }, renderSourceBadges(item)),
+					E('td', { 'class': 'td' }, renderSourceText(item)),
 					E('td', { 'class': 'td', style: api.WRAP_STYLE }, formatBanReasonSite(item)),
 					E('td', { 'class': 'td', style: api.MONO_STYLE }, remSec != null ? api.fmtDuration(remSec) : '—'),
 					E('td', { 'class': 'td right' }, [
@@ -788,17 +515,19 @@ return baseclass.extend({
 			var tbl = E('table', { 'class': 'table' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
 					E('th', { 'class': 'th' }, 'IP'),
-					E('th', { 'class': 'th' }, '国家/地区'),
+					E('th', { 'class': 'th' }, '归属地'),
 					E('th', { 'class': 'th' }, '来源'),
-					E('th', { 'class': 'th' }, '原因 / 站点'),
-					E('th', { 'class': 'th' }, '剩余时长'),
+					E('th', { 'class': 'th' }, '原因'),
+					E('th', { 'class': 'th' }, '剩余时间'),
 					E('th', { 'class': 'th right' }, '操作')
 				])
 			].concat(rows));
 
-			var children = [ tbl ];
+			var footerNodes = [
+				E('span', { 'class': 'cbi-section-descr', style: 'margin:0;' }, '共 ' + api.fmtNum(total) + ' 条')
+			];
 			if (totalPages > 1) {
-				children.push(E('div', { style: 'margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;' }, [
+				footerNodes.push(E('div', { style: 'display:inline-flex;align-items:center;gap:8px;' }, [
 					E('button', {
 						type: 'button',
 						'class': 'cbi-button cbi-button-neutral',
@@ -810,7 +539,7 @@ return baseclass.extend({
 							}
 						}
 					}, '上一页'),
-					E('span', { style: api.MONO_STYLE }, '第 ' + bansState.page + ' / ' + totalPages + ' 页'),
+					E('span', { style: api.MONO_STYLE }, bansState.page + ' / ' + totalPages),
 					E('button', {
 						type: 'button',
 						'class': 'cbi-button cbi-button-neutral',
@@ -824,7 +553,11 @@ return baseclass.extend({
 					}, '下一页')
 				]));
 			}
-			dom.content(bansTableBox, children);
+
+			dom.content(bansTableBox, [
+				tbl,
+				E('div', { style: 'margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;' }, footerNodes)
+			]);
 		}
 
 		function fetchBans() {
@@ -832,9 +565,9 @@ return baseclass.extend({
 			return api.callBans(
 				bansState.search,
 				bansState.source,
-				bansState.site,
-				bansState.sort,
-				bansState.order,
+				'',
+				'expires',
+				'desc',
 				bansState.page,
 				bansState.pageSize
 			).then(function(res) {
@@ -844,58 +577,35 @@ return baseclass.extend({
 			}).catch(function(err) {
 				if (!reqGuard.isLatest('bans', seq))
 					return;
-				renderAlert(bansErrorBox, 'danger', '无法读取活跃封禁列表', [
-					api.translateError(err, 'RPC 请求失败，请稍后重试')
+				renderAlert(bansErrorBox, 'danger', null, [
+					api.translateError(err, '请求失败，请稍后重试')
 				]);
 				renderAlert(bansWarnBox, 'warning', null, []);
-				bansMetaBox.textContent = '读取失败（' + nowText() + '）';
 				dom.content(bansTableBox, []);
 			});
 		}
 
-		subTabPanes.bans = E('div', { 'class': 'cbi-section', style: 'margin-top:0;' }, [
-			E('h3', { style: 'margin-top:0;' }, '活跃封禁'),
-			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;' }, [
-				banIpInput,
-				banDurationSelect,
-				banBtn
-			]),
+		subTabPanes.bans = E('div', {
+			'class': 'cbi-section',
+			style: (activeSubTab === 'bans' ? '' : 'display:none;') + 'margin-top:0;'
+		}, [
 			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;' }, [
 				searchInput,
-				sourceSelect,
-				siteInput,
-				sortSelect,
-				orderSelect,
-				bansRefreshBtn
+				sourceSelect
 			]),
 			bansErrorBox,
 			bansWarnBox,
-			bansMetaBox,
 			bansTableBox
 		]);
 
 		// ============================================================
-		// 2. 联动记录 (linkage)
+		// 2. 反代联动 (linkage)
 		// ============================================================
-		var linkageLoaded = false;
 		var linkageErrorBox = E('div', { 'class': 'alert-message danger', style: 'display:none;margin-bottom:10px;' });
 		var linkageWarnBox = E('div', { 'class': 'alert-message warning', style: 'display:none;margin-bottom:10px;' });
-		var linkageMetaBox = E('div', { 'class': 'cbi-section-descr', style: api.MONO_STYLE + 'margin-bottom:8px;' }, '正在读取联动记录…');
-		var linkageTableBox = E('div');
-
-		var linkagePauseBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() { togglePause('linkage'); }
-		}, '暂停刷新');
-		var linkageRefreshBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() { fetchLinkage(); }
-		}, '立即刷新');
+		var linkageTableBox = E('div', {}, [ E('p', { 'class': 'cbi-section-descr' }, '正在加载…') ]);
 
 		function renderLinkageResponse(res) {
-			linkageLoaded = true;
 			var records = res && Array.isArray(res.records) ? res.records :
 				(res && Array.isArray(res.items) ? res.items :
 				(res && Array.isArray(res.linkage_bans) ? res.linkage_bans :
@@ -907,62 +617,55 @@ return baseclass.extend({
 			if (!res || typeof res !== 'object' || res.ok === false)
 				fatalErr = api.translateError(res, '联动记录读取失败');
 			else if (res.ipc_error)
-				fatalErr = 'watch IPC 读取失败：' + api.translateError(res.ipc_error, String(res.ipc_error));
+				fatalErr = '反代联动服务读取失败：' + api.translateError(res.ipc_error, String(res.ipc_error));
 			else if (res.watch_error)
-				fatalErr = 'watch 状态读取失败：' + api.translateError(res.watch_error, String(res.watch_error));
+				fatalErr = '反代联动状态读取失败：' + api.translateError(res.watch_error, String(res.watch_error));
 
 			if (fatalErr || (errList.length && !records.length)) {
 				var allMsgs = fatalErr ? [ fatalErr ].concat(errList) : errList;
-				renderAlert(linkageErrorBox, 'danger', '无法读取联动记录', allMsgs);
+				renderAlert(linkageErrorBox, 'danger', null, allMsgs);
 				renderAlert(linkageWarnBox, 'warning', null, []);
-				linkageMetaBox.textContent = '读取失败（' + nowText() + '）' + (isTabPaused('linkage') ? ' · 已暂停刷新' : '');
 				dom.content(linkageTableBox, []);
 				return;
 			}
 
 			renderAlert(linkageErrorBox, 'danger', null, []);
-			renderAlert(linkageWarnBox, 'warning', errList.length ? '部分联动数据源异常' : null, errList);
-
-			var bannedCount = 0;
-			var monitorCount = 0;
-			var otherCount = 0;
-			records.forEach(function(rec) {
-				var key = outcomeKey(rec);
-				if (key === 'banned') bannedCount++;
-				else if (key === 'monitor') monitorCount++;
-				else otherCount++;
-			});
-
-			var pauseTag = isTabPaused('linkage') ? ' · 已暂停刷新' : '';
-			linkageMetaBox.textContent = '共 ' + api.fmtNum(records.length) + ' 条联动记录（已封禁 ' +
-				api.fmtNum(bannedCount) + '，仅观察 ' + api.fmtNum(monitorCount) + '，其他 ' +
-				api.fmtNum(otherCount) + '；仅观察不计入实际封禁）· 最近刷新：' + nowText() + pauseTag;
+			renderAlert(linkageWarnBox, 'warning', null, errList);
 
 			if (!records.length) {
 				dom.content(linkageTableBox, [
-					E('p', { 'class': 'cbi-section-descr' }, '当前无联动记录（共 0 条）。')
+					E('p', { 'class': 'cbi-section-descr' }, '暂无联动记录。')
 				]);
 				return;
 			}
 
+			var bannedCount = 0;
+			var monitorCount = 0;
+			records.forEach(function(rec) {
+				var key = outcomeKey(rec);
+				if (key === 'banned') bannedCount++;
+				else if (key === 'monitor') monitorCount++;
+			});
+
+			var parts = [];
+			if (bannedCount > 0) parts.push('已封禁 ' + api.fmtNum(bannedCount));
+			if (monitorCount > 0) parts.push('仅观察 ' + api.fmtNum(monitorCount));
+			var summaryText = '共 ' + api.fmtNum(records.length) + ' 条' + (parts.length ? (' · ' + parts.join('，')) : '');
+
 			var rows = records.map(function(rec) {
 				var key = outcomeKey(rec);
 				var outcomeText = OUTCOME_LABELS[key] || (rec && rec.outcome ? String(rec.outcome) : '未知');
-				var siteText = formatSitePort(rec && (rec.site || rec.host), rec && rec.port) || '未知';
+				var siteText = formatSitePort(rec && (rec.site || rec.host), rec && rec.port) || '—';
 				var reasonRaw = firstNonEmpty(rec && rec.reason);
-				var reasonText = reasonRaw ? (REASON_LABELS[reasonRaw] || reasonRaw) : '未知';
-				var deadlineText = (rec && typeof rec.expires_at === 'number' && rec.expires_at > 0)
-					? api.fmtEpoch(rec.expires_at)
-					: '—';
+				var reasonText = reasonRaw ? (REASON_LABELS[reasonRaw] || reasonRaw) : '—';
 
 				return E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', style: api.MONO_STYLE }, api.fmtTime(rec && (rec.time || rec.ts || rec.created_at))),
-					E('td', { 'class': 'td', style: api.MONO_STYLE + api.WRAP_STYLE }, firstNonEmpty(rec && rec.ip, '未知')),
+					E('td', { 'class': 'td', style: api.MONO_STYLE + api.WRAP_STYLE }, firstNonEmpty(rec && rec.ip, '—')),
 					E('td', { 'class': 'td' }, firstNonEmpty(rec && rec.country, rec && rec.region, '未知')),
 					E('td', { 'class': 'td', style: api.WRAP_STYLE }, siteText),
 					E('td', { 'class': 'td', style: api.WRAP_STYLE }, reasonText),
-					E('td', { 'class': 'td', style: api.MONO_STYLE }, deadlineText),
-					E('td', { 'class': 'td' }, E('span', { 'class': 'label' }, outcomeText))
+					E('td', { 'class': 'td' }, outcomeText)
 				]);
 			});
 
@@ -971,13 +674,15 @@ return baseclass.extend({
 					E('tr', { 'class': 'tr table-titles' }, [
 						E('th', { 'class': 'th' }, '时间'),
 						E('th', { 'class': 'th' }, 'IP'),
-						E('th', { 'class': 'th' }, '地区'),
+						E('th', { 'class': 'th' }, '归属地'),
 						E('th', { 'class': 'th' }, '站点'),
 						E('th', { 'class': 'th' }, '原因'),
-						E('th', { 'class': 'th' }, '截止时间'),
 						E('th', { 'class': 'th' }, '结果')
 					])
-				].concat(rows))
+				].concat(rows)),
+				E('div', { style: 'margin-top:8px;' }, [
+					E('span', { 'class': 'cbi-section-descr', style: 'margin:0;' }, summaryText)
+				])
 			]);
 		}
 
@@ -990,299 +695,121 @@ return baseclass.extend({
 			}).catch(function(err) {
 				if (!reqGuard.isLatest('linkage', seq))
 					return;
-				linkageLoaded = true;
-				renderAlert(linkageErrorBox, 'danger', '无法读取联动记录', [
-					api.translateError(err, 'RPC 请求失败，请稍后重试')
+				renderAlert(linkageErrorBox, 'danger', null, [
+					api.translateError(err, '请求失败，请稍后重试')
 				]);
 				renderAlert(linkageWarnBox, 'warning', null, []);
-				linkageMetaBox.textContent = '读取失败（' + nowText() + '）' + (isTabPaused('linkage') ? ' · 已暂停刷新' : '');
 				dom.content(linkageTableBox, []);
 			});
 		}
 
-		subTabPanes.linkage = E('div', { 'class': 'cbi-section', style: 'display:none;margin-top:0;' }, [
-			E('h3', { style: 'margin-top:0;' }, '联动记录'),
-			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;' }, [
-				linkagePauseBtn,
-				linkageRefreshBtn
-			]),
+		subTabPanes.linkage = E('div', {
+			'class': 'cbi-section',
+			style: (activeSubTab === 'linkage' ? '' : 'display:none;') + 'margin-top:0;'
+		}, [
 			linkageErrorBox,
 			linkageWarnBox,
-			linkageMetaBox,
 			linkageTableBox
 		]);
 
 		// ============================================================
-		// 3. 拦截日志 (logs)
+		// 3. 拦截日志 (logs) — Top rankings (ports / countries / rules)
 		// ============================================================
-		var logsLoaded = false;
-		var logsSource = 'all';
-		var allLogLines = [];
-		var logsLastFetchedAt = '';
-		var logsPendingOverwrite = false;
-
-		var logsSummaryBox = E('div', { style: 'margin-bottom:10px;' });
 		var logsErrorBox = E('div', { 'class': 'alert-message danger', style: 'display:none;margin-bottom:10px;' });
 		var logsWarnBox = E('div', { 'class': 'alert-message warning', style: 'display:none;margin-bottom:10px;' });
-		var logsMetaBox = E('div', { 'class': 'cbi-section-descr', style: api.MONO_STYLE + 'margin-bottom:8px;' }, '正在读取拦截日志…');
+		var logsBodyBox = E('div', {}, [ E('p', { 'class': 'cbi-section-descr' }, '正在加载…') ]);
 
-		var logsSourceSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { value: 'all', selected: 'selected' }, '全部来源'),
-			E('option', { value: 'nft' }, 'nftables 内核计数'),
-			E('option', { value: 'syslog' }, '系统日志采样'),
-			E('option', { value: 'watch' }, 'watch 内存事件')
-		]);
-		var logsSearchInput = E('input', {
-			type: 'text',
-			'class': 'cbi-input-text',
-			placeholder: '本地过滤当前日志…',
-			style: 'min-width:190px;'
-		});
-		var logsPauseBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() { togglePause('logs'); }
-		}, '暂停刷新');
-		var logsRefreshBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() { fetchLogs(true); }
-		}, '立即刷新');
-		var logsCopyBtn = E('button', {
-			type: 'button',
-			'class': 'cbi-button cbi-button-neutral',
-			click: function() {
-				var content = logsTextarea.value || '';
-				copyTextToClipboard(content).then(function() {
-					ui.addNotification(null, E('p', '已复制当前显示结果到剪贴板。'), 'info');
-				}).catch(function(err) {
-					ui.addNotification(null, E('p', '复制失败：' + String(err)), 'warning');
-				});
-			}
-		}, '复制当前结果');
-
-		var logsTextarea = E('textarea', {
-			readonly: 'readonly',
-			rows: '20',
-			style: 'width:100%;font-family:monospace;font-size:12px;box-sizing:border-box;resize:vertical;' + api.WRAP_STYLE
-		});
-
-		function hasActiveTextSelection() {
-			return typeof logsTextarea.selectionStart === 'number' &&
-				typeof logsTextarea.selectionEnd === 'number' &&
-				logsTextarea.selectionStart !== logsTextarea.selectionEnd;
-		}
-
-		function filterLogLines() {
-			var q = logsSearchInput.value.trim().toLowerCase();
-			if (!q)
-				return allLogLines.slice();
-			return allLogLines.filter(function(line) {
-				return line.toLowerCase().indexOf(q) !== -1;
-			});
-		}
-
-		function updateLogsMeta(displayedCount) {
-			var pauseTag = isTabPaused('logs') ? ' · 已暂停刷新' : '';
-			var pendingTag = logsPendingOverwrite ? ' · 检测到文本选择，暂缓覆写' : '';
-			var fetchTag = logsLastFetchedAt || '未刷新';
-			logsMetaBox.textContent = '当前显示 ' + api.fmtNum(displayedCount) + ' / ' +
-				api.fmtNum(allLogLines.length) + ' 行 · 最近拉取：' + fetchTag + pauseTag + pendingTag;
-		}
-
-		function applyTextareaFilter(forceOverwrite) {
-			var filtered = filterLogLines();
-			var nextText = filtered.join('\n');
-			if (!forceOverwrite && hasActiveTextSelection()) {
-				logsPendingOverwrite = true;
-				updateLogsMeta(filtered.length);
-				return;
-			}
-			logsPendingOverwrite = false;
-			if (logsTextarea.value !== nextText) {
-				var prevScrollTop = logsTextarea.scrollTop;
-				var wasFocused = (document.activeElement === logsTextarea);
-				var prevStart = logsTextarea.selectionStart;
-				var prevEnd = logsTextarea.selectionEnd;
-
-				logsTextarea.value = nextText;
-				logsTextarea.scrollTop = prevScrollTop;
-
-				if (wasFocused && typeof prevStart === 'number' && typeof prevEnd === 'number') {
-					var maxLen = nextText.length;
-					try {
-						logsTextarea.setSelectionRange(Math.min(prevStart, maxLen), Math.min(prevEnd, maxLen));
-					} catch (e) {}
-				}
-			}
-			updateLogsMeta(filtered.length);
-		}
-
-		function renderLogsSummary(res, counts) {
-			res = res || {};
-			var ret = (res.retention && typeof res.retention === 'object') ? res.retention : {};
-			var nftData = res.counters_summary || res.nft_counters || res.counters || null;
-			var sysData = res.syslog_events || res.firewall_logs || res.syslog || null;
-			var watchEvents = Array.isArray(res.watch_events) ? res.watch_events :
-				(Array.isArray(res.nginx_events) ? res.nginx_events : []);
-
-			var nftText = '未查询 / 无数据';
-			if (Array.isArray(nftData)) {
-				nftText = nftData.length + ' 项规则计数';
-			} else if (nftData && typeof nftData === 'object') {
-				var pkts = nftData.total_dropped_packets != null ? api.fmtNum(nftData.total_dropped_packets) + ' 包' : '—';
-				var bytes = nftData.total_dropped_bytes != null ? api.fmtBytes(nftData.total_dropped_bytes) : '—';
-				var since = nftData.counters_since ? api.fmtTime(nftData.counters_since) : '未知';
-				nftText = '累计丢弃 ' + pkts + '（' + bytes + '）· 统计起点：' + since;
-			}
-			nftText += ' · 保留范围：' + firstNonEmpty(ret.nft, '自上次防火墙规则应用起的内核累计');
-
-			var sysText = '未查询 / 无数据';
-			if (Array.isArray(sysData)) {
-				sysText = api.fmtNum(sysData.length) + ' 条采样日志（限速采样，非内核全量丢包计数）';
-			} else if (sysData && typeof sysData === 'object') {
-				var evTotal = sysData.total_events != null ? api.fmtNum(sysData.total_events) : api.fmtNum(counts.syslogCount);
-				var uniqIPs = sysData.unique_ips != null ? api.fmtNum(sysData.unique_ips) : '0';
-				sysText = '采样 ' + evTotal + ' 次 / 独立 IP ' + uniqIPs + ' 个（限速采样，非内核全量丢包计数）';
-			}
-			sysText += ' · 保留范围：' + firstNonEmpty(ret.syslog, '系统日志环缓冲区最近记录');
-
-			var watchText = api.fmtNum(watchEvents.length) + ' 条内存事件（仅记录脱敏 uri_cat，零查询参数与凭据）' +
-				' · 保留范围：' + firstNonEmpty(ret.watch, 'watch 进程内存环缓冲区最近 500 条');
-
-			dom.content(logsSummaryBox, [
-				E('table', { 'class': 'table' }, [
-					api.kvRow('nftables 内核计数', E('span', { style: api.MONO_STYLE + api.WRAP_STYLE }, nftText)),
-					api.kvRow('系统日志采样（限速采样）', E('span', { style: api.MONO_STYLE + api.WRAP_STYLE }, sysText)),
-					api.kvRow('watch 内存事件', E('span', { style: api.MONO_STYLE + api.WRAP_STYLE }, watchText))
-				])
-			]);
-		}
-
-		function renderLogsResponse(res, forceOverwrite) {
-			logsLoaded = true;
-			logsLastFetchedAt = res && res.collected_at ? api.fmtTime(res.collected_at) : nowText();
-
+		function renderLogsResponse(res) {
 			if (!res || typeof res !== 'object' || !res.ok) {
-				var errMsg = api.translateError(res, '拦截日志读取失败');
+				var errMsg = api.translateError(res, '拦截统计读取失败');
 				var failList = [ errMsg ].concat(normalizeErrorList(res && res.errors));
-				renderAlert(logsErrorBox, 'danger', '无法读取拦截日志', failList);
+				renderAlert(logsErrorBox, 'danger', null, failList);
 				renderAlert(logsWarnBox, 'warning', null, []);
-				renderLogsSummary({}, { nftCount: 0, syslogCount: 0, watchCount: 0 });
-				allLogLines = [];
-				applyTextareaFilter(false);
+				dom.content(logsBodyBox, []);
 				return;
 			}
 
 			renderAlert(logsErrorBox, 'danger', null, []);
-			var errList = normalizeErrorList(res.errors);
-			renderAlert(logsWarnBox, 'warning', errList.length ? '部分日志来源读取异常' : null, errList);
+			renderAlert(logsWarnBox, 'warning', null, normalizeErrorList(res.errors));
 
-			var formatted = formatLogsOutput(res, logsSource);
-			renderLogsSummary(res, formatted);
-			allLogLines = formatted.lines;
-			applyTextareaFilter(!!forceOverwrite);
+			var sys = (res.syslog_events && typeof res.syslog_events === 'object') ? res.syslog_events : {};
+			var byPort = Array.isArray(sys.by_port) ? sys.by_port : [];
+			var byCountry = Array.isArray(sys.by_country) ? sys.by_country : [];
+			var byReason = Array.isArray(sys.by_reason) ? sys.by_reason : [];
+
+			if (!byPort.length && !byCountry.length && !byReason.length) {
+				dom.content(logsBodyBox, [
+					E('p', { 'class': 'cbi-section-descr' }, '暂无拦截记录。')
+				]);
+				return;
+			}
+
+			var nodes = [];
+
+			var portSec = buildTopSection('被扫端口 Top', '协议 / 端口', byPort, function(p) {
+				return firstNonEmpty(p.proto, '-').toUpperCase() + '/' + firstNonEmpty(p.port, '-');
+			}, true);
+			if (portSec) nodes.push(portSec);
+
+			var countrySec = buildTopSection('来源地区 Top', '国家 / 地区', byCountry, function(c) {
+				return firstNonEmpty(c.country, '未知');
+			}, false);
+			if (countrySec) nodes.push(countrySec);
+
+			var reasonSec = buildTopSection('拦截规则分布', '规则', byReason, function(r) {
+				var k = String(r.reason || '').trim().toLowerCase();
+				return REASON_LABELS[k] || r.reason || '未知';
+			}, false);
+			if (reasonSec) nodes.push(reasonSec);
+
+			dom.content(logsBodyBox, nodes);
 		}
 
-		function fetchLogs(forceOverwrite) {
+		function fetchLogs() {
 			var seq = reqGuard.next('logs');
-			return api.callEvents('logs', logsSource, 200).then(function(res) {
+			return api.callEvents('logs', 'syslog', 200).then(function(res) {
 				if (!reqGuard.isLatest('logs', seq))
 					return;
-				renderLogsResponse(res, forceOverwrite);
+				renderLogsResponse(res);
 			}).catch(function(err) {
 				if (!reqGuard.isLatest('logs', seq))
 					return;
-				logsLoaded = true;
-				logsLastFetchedAt = nowText();
-				renderAlert(logsErrorBox, 'danger', '无法读取拦截日志', [
-					api.translateError(err, 'RPC 请求失败，请稍后重试')
+				renderAlert(logsErrorBox, 'danger', null, [
+					api.translateError(err, '请求失败，请稍后重试')
 				]);
 				renderAlert(logsWarnBox, 'warning', null, []);
-				updateLogsMeta(filterLogLines().length);
+				dom.content(logsBodyBox, []);
 			});
 		}
 
-		logsSourceSelect.addEventListener('change', function() {
-			logsSource = logsSourceSelect.value || 'all';
-			fetchLogs(true);
-		});
-
-		logsSearchInput.addEventListener('input', function() {
-			applyTextareaFilter(true);
-		});
-
-		subTabPanes.logs = E('div', { 'class': 'cbi-section', style: 'display:none;margin-top:0;' }, [
-			E('h3', { style: 'margin-top:0;' }, '拦截日志'),
-			logsSummaryBox,
-			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;' }, [
-				logsSourceSelect,
-				logsSearchInput,
-				logsPauseBtn,
-				logsRefreshBtn,
-				logsCopyBtn
-			]),
+		subTabPanes.logs = E('div', {
+			'class': 'cbi-section',
+			style: (activeSubTab === 'logs' ? '' : 'display:none;') + 'margin-top:0;'
+		}, [
 			logsErrorBox,
 			logsWarnBox,
-			logsMetaBox,
-			logsTextarea
+			logsBodyBox
 		]);
 
 		// ============================================================
-		// Pause & sub-tab lifecycle coordination
+		// Sub-tab lifecycle coordination (follows LuCI native polling)
 		// ============================================================
-		function isTabPaused(tabId) {
-			if (externalPaused) return true;
-			if (tabId === 'linkage' || tabId === 'logs')
-				return !!manualPaused[tabId];
-			return false;
-		}
-
-		function updatePauseButtons() {
-			var linkPaused = isTabPaused('linkage');
-			linkagePauseBtn.textContent = linkPaused ? '恢复刷新' : '暂停刷新';
-			linkagePauseBtn.className = linkPaused ? 'cbi-button cbi-button-apply' : 'cbi-button cbi-button-neutral';
-
-			var logPaused = isTabPaused('logs');
-			logsPauseBtn.textContent = logPaused ? '恢复刷新' : '暂停刷新';
-			logsPauseBtn.className = logPaused ? 'cbi-button cbi-button-apply' : 'cbi-button cbi-button-neutral';
-		}
-
-		function togglePause(tabId) {
-			if (isTabPaused(tabId)) {
-				externalPaused = false;
-				manualPaused[tabId] = false;
-				updatePauseButtons();
-				if (tabId === 'linkage')
-					fetchLinkage();
-				else if (tabId === 'logs')
-					fetchLogs(true);
-			} else {
-				manualPaused[tabId] = true;
-				updatePauseButtons();
-				if (tabId === 'logs')
-					updateLogsMeta(filterLogLines().length);
-			}
-		}
-
 		function switchSubTab(nextId) {
 			if (!subTabPanes[nextId] || nextId === activeSubTab)
 				return;
 			activeSubTab = nextId;
+			setSavedSubTab(nextId);
 			subTabSpecs.forEach(function(spec) {
 				var isCurrent = spec.id === activeSubTab;
-				subTabBtns[spec.id].className = isCurrent ? 'cbi-button cbi-button-action' : 'cbi-button cbi-button-neutral';
-				subTabBtns[spec.id].setAttribute('aria-selected', isCurrent ? 'true' : 'false');
+				subTabItems[spec.id].className = isCurrent ? 'cbi-tab' : 'cbi-tab-disabled';
 				subTabPanes[spec.id].style.display = isCurrent ? '' : 'none';
 			});
 			if (activeSubTab === 'bans') {
 				fetchBans();
 			} else if (activeSubTab === 'linkage') {
-				if (!isTabPaused('linkage') || !linkageLoaded)
-					fetchLinkage();
+				fetchLinkage();
 			} else if (activeSubTab === 'logs') {
-				if (!isTabPaused('logs') || !logsLoaded)
-					fetchLogs(false);
+				fetchLogs();
 			}
 		}
 
@@ -1291,43 +818,37 @@ return baseclass.extend({
 				return Promise.resolve();
 			if (activeSubTab === 'bans')
 				return fetchBans();
-			if (activeSubTab === 'linkage') {
-				if (isTabPaused('linkage') && linkageLoaded)
-					return Promise.resolve();
+			if (activeSubTab === 'linkage')
 				return fetchLinkage();
-			}
-			if (activeSubTab === 'logs') {
-				if (isTabPaused('logs') && logsLoaded)
-					return Promise.resolve();
-				return fetchLogs(false);
-			}
+			if (activeSubTab === 'logs')
+				return fetchLogs();
 			return Promise.resolve();
 		}
 
 		function setPaused(paused) {
 			externalPaused = !!paused;
-			updatePauseButtons();
-			if (activeSubTab === 'logs' && logsLoaded)
-				updateLogsMeta(filterLogLines().length);
 		}
 
 		function getActiveSubTab() {
 			return activeSubTab;
 		}
 
+		function isPaused() {
+			return !!externalPaused;
+		}
+
 		var rootNode = E('div', {}, [
-			subTabBar,
+			subTabMenu,
 			subTabPanes.bans,
 			subTabPanes.linkage,
 			subTabPanes.logs
 		]);
 
-		updatePauseButtons();
-
 		return {
 			node: rootNode,
 			refreshActive: refreshActive,
 			setPaused: setPaused,
+			isPaused: isPaused,
 			getActiveSubTab: getActiveSubTab
 		};
 	}

@@ -52,30 +52,108 @@ func BuiltinMap() map[string]FeedDef {
 
 func GeoIPURLs(cc string) (v4URL string, v6URL string) {
 	low := strings.ToLower(strings.TrimSpace(cc))
-	base := "https://" + "www.ipdeny.com/ipblocks/data/aggregated/"
-	return base + low + "-aggregated.zone", "https://" + "www.ipdeny.com/ipv6/ipaddresses/aggregated/" + low + "-aggregated.zone"
+	u := "https://" + "cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/" + low + ".txt"
+	return u, u
 }
 
 func GeoIPDBURL() string {
-	return "https://" + "cdn.jsdelivr.net/gh/P3TERX/GeoLite.mmdb@download/GeoLite2-Country.mmdb"
+	return "https://" + "cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/Country-without-asn.mmdb"
 }
 
-// SyncGeoIPDB ensures a local Country.mmdb exists for IP region annotation.
-// If the file already exists and is newer than 7 days, it skips re-downloading.
-func SyncGeoIPDB(ctx context.Context, destPath string, proxyAddr string) error {
+// SyncStage keeps validated downloads on the cache filesystem. Only the paths
+// change at publication, so large feeds need no second copy in RAM or on disk.
+type SyncStage struct {
+	dir     string
+	pending map[string]string
+}
+
+func NewSyncStage(dataDir string) (*SyncStage, error) {
+	if err := os.MkdirAll(filepath.Join(dataDir, "feeds"), 0o755); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(dataDir, ".sync-")
+	if err != nil {
+		return nil, err
+	}
+	return &SyncStage{dir: dir, pending: make(map[string]string)}, nil
+}
+
+func (s *SyncStage) Close() error { return os.RemoveAll(s.dir) }
+
+func (s *SyncStage) path(dst string) string {
+	if s != nil && s.pending[dst] != "" {
+		return s.pending[dst]
+	}
+	return dst
+}
+
+func (s *SyncStage) write(dst string, data []byte) error {
+	if s == nil {
+		return WriteAtomic(dst, data)
+	}
+	// Unchanged text feeds do not need a flash write. MMDB mtime, in
+	// contrast, determines when the next download is due.
+	if filepath.Ext(dst) == ".txt" && identicalFile(s.path(dst), data) {
+		return nil
+	}
+	tmp := filepath.Join(s.dir, filepath.Base(dst))
+	if err := WriteAtomic(tmp, data); err != nil {
+		return err
+	}
+	s.pending[dst] = tmp
+	return nil
+}
+
+func identicalFile(path string, data []byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() != int64(len(data)) {
+		return false
+	}
+	var buf [32 * 1024]byte
+	for len(data) > 0 {
+		n := min(len(data), len(buf))
+		if _, err := io.ReadFull(f, buf[:n]); err != nil || !bytes.Equal(buf[:n], data[:n]) {
+			return false
+		}
+		data = data[n:]
+	}
+	return true
+}
+
+// Publish atomically replaces each successful source under the caller's
+// reconcile lock, after the caller has revalidated the config version.
+func (s *SyncStage) Publish() error {
+	for dst, tmp := range s.pending {
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncGeoIPDB reports whether a new database was downloaded and validated.
+func (s *SyncStage) SyncGeoIPDB(ctx context.Context, destPath string, proxyAddr string) (bool, error) {
 	if fi, err := os.Stat(destPath); err == nil && fi.Size() > 100*1024 {
 		if time.Since(fi.ModTime()) < 7*24*time.Hour {
-			return nil
+			if _, err := geoip.Open(destPath); err == nil {
+				return false, nil
+			}
 		}
 	}
 	data, _, err := FetchWithFallback(ctx, GeoIPDBURL(), proxyAddr)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := geoip.FromBytes(data); err != nil {
-		return fmt.Errorf("invalid mmdb payload: %w", err)
+		return false, fmt.Errorf("invalid mmdb payload: %w", err)
 	}
-	return WriteAtomic(destPath, data)
+	err = s.write(destPath, data)
+	return err == nil, err
 }
 
 // CustomFeedID returns a stable cache ID derived from the custom feed URL.
@@ -230,17 +308,22 @@ func CacheFile(cacheDir, id string) string {
 	return filepath.Join(cacheDir, safe+".txt")
 }
 
-func sourceCounts(id string, data []byte) (int, int) {
+// Use the same address families for download validation and firewall input.
+func sourcePrefixes(id string, data []byte) ([]netip.Prefix, []netip.Prefix) {
 	v4, v6, _ := cidr.ParseLines(bytes.NewReader(data), true)
-	// Match the family LoadMergedGeoIP actually consumes from each zone.
 	switch {
 	case strings.HasPrefix(id, "geo_v4_"):
-		return len(v4), 0
-	case strings.HasPrefix(id, "geo_v6_"):
-		return 0, len(v6)
+		return v4, nil
+	case id == "feed_spamhaus_dropv6", strings.HasPrefix(id, "geo_v6_"):
+		return nil, v6
 	default:
-		return len(v4), len(v6)
+		return v4, v6
 	}
+}
+
+func sourceCounts(id string, data []byte) (int, int) {
+	v4, v6 := sourcePrefixes(id, data)
+	return len(v4), len(v6)
 }
 
 // SyncAll downloads requested feeds and GeoIP country zones into cacheDir, preserving
@@ -250,6 +333,15 @@ func SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 }
 
 func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string, geoURLs func(string) (string, string)) SyncReport {
+	return (*SyncStage)(nil).syncAll(ctx, cacheDir, feedIDs, customURLs, geoMode, countries, proxyAddr, geoURLs)
+}
+
+// SyncAll stages validated results while reading failed sources from the live cache.
+func (s *SyncStage) SyncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string) SyncReport {
+	return s.syncAll(ctx, cacheDir, feedIDs, customURLs, geoMode, countries, proxyAddr, GeoIPURLs)
+}
+
+func (s *SyncStage) syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs []string, geoMode string, countries []string, proxyAddr string, geoURLs func(string) (string, string)) SyncReport {
 	now := time.Now().Format("2006-01-02 15:04:05")
 	rep := SyncReport{
 		OK:   true,
@@ -284,7 +376,7 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 			v4, v6 := sourceCounts(id, data)
 			if v4+v6 == 0 {
 				err = fmt.Errorf("no valid CIDRs parsed")
-			} else if werr := WriteAtomic(dst, data); werr != nil {
+			} else if werr := s.write(dst, data); werr != nil {
 				err = werr
 			} else {
 				res.OK = true
@@ -327,27 +419,83 @@ func syncAll(ctx context.Context, cacheDir string, feedIDs []string, customURLs 
 		}
 		rep.Sources = append(rep.Sources, fetchOne(CustomFeedID(u), "custom", SanitizeCustomDisplay(u), u))
 	}
-	if geoMode == "allow" || geoMode == "block" {
+	shouldSyncGeo := (geoMode == "allow" || geoMode == "block" || geoMode == "rules") && len(countries) > 0
+	if shouldSyncGeo {
+		seenCC := make(map[string]bool, len(countries))
 		for _, cc := range countries {
 			cc = strings.TrimSpace(cc)
 			if len(cc) != 2 {
 				continue
 			}
 			low := strings.ToLower(cc)
-			upper := strings.ToUpper(cc)
+			if seenCC[low] {
+				continue
+			}
+			seenCC[low] = true
+			upper := strings.ToUpper(low)
 			v4u, v6u := geoURLs(low)
-			rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper), v4u))
-			rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper), v6u))
+			if v4u != v6u {
+				rep.Sources = append(rep.Sources, fetchOne("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper), v4u))
+				rep.Sources = append(rep.Sources, fetchOne("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper), v6u))
+				continue
+			}
+			// Combined dual-stack source (Loyalsoldier/geoip text/<cc>.txt): fetch once, split into v4/v6 cache files.
+			data, usedProxy, fetchErr := FetchWithFallback(ctx, v4u, proxyAddr)
+			if usedProxy {
+				rep.ProxyUsed = true
+			}
+			recordFamily := func(id, kind, displayName string) SourceResult {
+				res := SourceResult{
+					ID:            id,
+					Kind:          kind,
+					DisplayName:   displayName,
+					LastAttemptAt: now,
+				}
+				dst := CacheFile(cacheDir, id)
+				err := fetchErr
+				if err == nil {
+					v4, v6 := sourceCounts(id, data)
+					if v4+v6 == 0 {
+						err = fmt.Errorf("no valid CIDRs parsed")
+					} else if werr := s.write(dst, data); werr != nil {
+						err = werr
+					} else {
+						res.OK = true
+						res.Status = "ok"
+						res.LastSuccessAt = now
+						res.V4Count = v4
+						res.V6Count = v6
+						return res
+					}
+				}
+				res.Error = err.Error()
+				if cachedData, cerr := os.ReadFile(dst); cerr == nil {
+					v4, v6 := sourceCounts(id, cachedData)
+					if v4+v6 > 0 {
+						res.Cached = true
+						res.Status = "cached"
+						res.LastSuccessAt = prevSuccess[id]
+						res.V4Count = v4
+						res.V6Count = v6
+						return res
+					}
+				}
+				res.Status = "unavailable"
+				rep.OK = false
+				return res
+			}
+			rep.Sources = append(rep.Sources, recordFamily("geo_v4_"+low, "geo_v4", fmt.Sprintf("GeoIP %s (IPv4)", upper)))
+			rep.Sources = append(rep.Sources, recordFamily("geo_v6_"+low, "geo_v6", fmt.Sprintf("GeoIP %s (IPv6)", upper)))
 		}
 	}
 
-	fv4, fv6 := LoadMergedFeeds(cacheDir, feedIDs, customURLs)
+	fv4, fv6 := s.loadMergedFeeds(cacheDir, feedIDs, customURLs)
 	rep.FeedV4Total = len(fv4)
 	rep.FeedV6Total = len(fv6)
-	if geoMode == "allow" || geoMode == "block" {
-		gv4, gv6 := LoadMergedGeoIP(cacheDir, countries)
-		rep.GeoV4Total = len(gv4)
-		rep.GeoV6Total = len(gv6)
+	if shouldSyncGeo {
+		geo := s.loadGeoIPDetailed(cacheDir, countries, "block")
+		rep.GeoV4Total = len(geo.V4)
+		rep.GeoV6Total = len(geo.V6)
 	}
 
 	return rep
@@ -377,13 +525,17 @@ func SaveSyncReport(cacheDir string, rep SyncReport) error {
 }
 
 func LoadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
+	return (*SyncStage)(nil).loadMergedFeeds(cacheDir, feedIDs, customURLs)
+}
+
+func (s *SyncStage) loadMergedFeeds(cacheDir string, feedIDs []string, customURLs []string) (v4 []netip.Prefix, v6 []netip.Prefix) {
 	var raw4, raw6 []netip.Prefix
 	load := func(id string) {
-		data, err := os.ReadFile(CacheFile(cacheDir, id))
+		data, err := os.ReadFile(s.path(CacheFile(cacheDir, id)))
 		if err != nil {
 			return
 		}
-		a4, a6, _ := cidr.ParseLines(bytes.NewReader(data), true)
+		a4, a6 := sourcePrefixes(id, data)
 		raw4 = append(raw4, a4...)
 		raw6 = append(raw6, a6...)
 	}
@@ -414,6 +566,10 @@ type GeoLoadResult struct {
 // blocking legitimate traffic from missing countries; in "block" mode, all valid
 // cached prefixes are returned along with missing-country metadata.
 func LoadGeoIPDetailed(cacheDir string, countries []string, mode string) GeoLoadResult {
+	return (*SyncStage)(nil).loadGeoIPDetailed(cacheDir, countries, mode)
+}
+
+func (s *SyncStage) loadGeoIPDetailed(cacheDir string, countries []string, mode string) GeoLoadResult {
 	res := GeoLoadResult{
 		V4Complete: true,
 		V6Complete: true,
@@ -438,10 +594,10 @@ func LoadGeoIPDetailed(cacheDir string, countries []string, mode string) GeoLoad
 		seen[low] = true
 		upper := strings.ToUpper(low)
 		var a4, a6 []netip.Prefix
-		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v4_"+low)); err == nil {
+		if data, err := os.ReadFile(s.path(CacheFile(cacheDir, "geo_v4_"+low))); err == nil {
 			a4, _, _ = cidr.ParseLines(bytes.NewReader(data), true)
 		}
-		if data, err := os.ReadFile(CacheFile(cacheDir, "geo_v6_"+low)); err == nil {
+		if data, err := os.ReadFile(s.path(CacheFile(cacheDir, "geo_v6_"+low))); err == nil {
 			_, a6, _ = cidr.ParseLines(bytes.NewReader(data), true)
 		}
 		if len(a4) == 0 {
