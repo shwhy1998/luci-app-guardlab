@@ -176,9 +176,12 @@ return view.extend({
 
 	addFooter: function() {
 		var footer = this.super('addFooter', arguments);
-		this._globalFooter = footer;
-		if (footer && footer.style)
-			footer.style.display = (this._activeTab === 'sites' || this._activeTab === 'firewall') ? '' : 'none';
+		var actions = (footer && typeof footer.querySelector === 'function')
+			? footer.querySelector('.cbi-page-actions')
+			: null;
+		this._globalFooter = actions || (footer && footer.style ? footer : null);
+		if (this._globalFooter && this._globalFooter.style)
+			this._globalFooter.style.display = (this._activeTab === 'sites' || this._activeTab === 'firewall') ? '' : 'none';
 		return footer;
 	},
 
@@ -533,12 +536,21 @@ return view.extend({
 			} catch (e) {}
 			var tabPersistReady = false;
 
+			if (savedMainTab) {
+				activeTab = savedMainTab;
+				self._activeTab = savedMainTab;
+				panes.forEach(function(pane) {
+					if (pane.getAttribute('data-tab') === savedMainTab)
+						pane.setAttribute('data-tab-active', 'true');
+				});
+			}
+
 			panes.forEach(function(pane) {
 				pane.addEventListener('cbi-tab-active', function(ev) {
-					if (ev.target !== pane) return;
+					if (ev.target !== pane || pane.getAttribute('data-tab-active') !== 'true') return;
 					var tab = (ev && ev.detail && ev.detail.tab) || pane.getAttribute('data-tab') || 'overview';
 					activeTab = tab;
-					if (tabPersistReady && MAIN_TABS[tab] && pane.getAttribute('data-tab-active') === 'true') {
+					if (tabPersistReady && MAIN_TABS[tab]) {
 						try { window.sessionStorage.setItem('guardlab.main_tab', tab); } catch (e) {}
 					}
 					overviewTick = 0;
@@ -555,11 +567,14 @@ return view.extend({
 				tabsRoot.previousElementSibling.style.marginTop = '10px';
 				tabsRoot.previousElementSibling.style.marginBottom = '10px';
 			}
+			for (var pIdx = 0; pIdx < panes.length; pIdx++) {
+				if (panes[pIdx].getAttribute('data-tab-active') === 'true') {
+					activeTab = panes[pIdx].getAttribute('data-tab') || activeTab;
+					break;
+				}
+			}
 			tabPersistReady = true;
-			if (savedMainTab && savedMainTab !== activeTab)
-				navigateToTab(savedMainTab);
-			else
-				syncFooterVisibility(activeTab);
+			syncFooterVisibility(activeTab);
 
 			if (self._visHandler)
 				document.removeEventListener('visibilitychange', self._visHandler);
