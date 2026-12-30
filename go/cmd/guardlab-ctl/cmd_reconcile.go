@@ -266,13 +266,12 @@ func applyNginxDomain(cfg config.Config, luci config.LuciEntryConfig) (apply.Ngi
 		RunReload: runNginxReload,
 		VerifyApplied: func(res nginxgen.RenderResult) error {
 			captured = res
-			if err := verifySiteListeners(res.ListenerGroups); err != nil {
-				return err
+			if len(beforeWorkers) > 0 && !waitForWorkerReload(beforeWorkers, 3*time.Second) {
+				return fmt.Errorf("nginx worker PIDs did not reload within 3s")
 			}
-			if len(beforeWorkers) > 0 && !waitForWorkerReload(beforeWorkers, 2*time.Second) {
-				return fmt.Errorf("nginx worker PIDs did not reload within 2s")
-			}
-			return nil
+			return retryUntil(3*time.Second, 100*time.Millisecond, func() error {
+				return verifySiteListeners(res.ListenerGroups)
+			})
 		},
 	})
 	if applyErr != nil {
@@ -365,6 +364,22 @@ func verifySiteListeners(groups []nginxgen.ListenerGroup) error {
 		}
 	}
 	return nil
+}
+
+func retryUntil(timeout, interval time.Duration, check func() error) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		if err := check(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			return lastErr
+		}
+		time.Sleep(interval)
+	}
 }
 
 func waitForWorkerReload(before []int, timeout time.Duration) bool {
@@ -630,6 +645,8 @@ func cmdStop() {
 		printErrCode("STATE_WRITE_FAILED", "save state failed: "+err.Error())
 		os.Exit(1)
 	}
+	var resp map[string]any
+	_ = queryWatchIPC(watchSockPath(), map[string]any{"op": "reload"}, &resp)
 	writeJSON(map[string]any{"ok": true, "stopped": true})
 }
 

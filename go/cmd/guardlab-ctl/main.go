@@ -866,7 +866,9 @@ func buildEntryDeps() entry.Deps {
 		RunTest:    runNginxTest,
 		RunReload:  runNginxReload,
 		VerifyListeners: func(e config.LuciEntryConfig) error {
-			return entry.VerifyProcListeners(e, "/proc/net/tcp", "/proc/net/tcp6")
+			return retryUntil(3*time.Second, 100*time.Millisecond, func() error {
+				return entry.VerifyProcListeners(e, "/proc/net/tcp", "/proc/net/tcp6")
+			})
 		},
 		StartWatchdog: startEntryWatchdog,
 	}

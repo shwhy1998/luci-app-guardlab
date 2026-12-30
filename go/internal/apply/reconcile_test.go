@@ -874,3 +874,103 @@ func TestLockNonNestingCheck(t *testing.T) {
 		t.Fatalf("expected RFC3339 UpdatedAt, got %q", rep.State.UpdatedAt)
 	}
 }
+
+func TestModuleAllFlushesStateBeforeReloadWatch(t *testing.T) {
+	f := newFakeEnv(t)
+	deps := f.deps()
+	origReload := deps.ReloadWatch
+	var sawActiveOnDisk bool
+	deps.ReloadWatch = func(cfg config.Config, wanIPs []string, wanVerified bool, fwActive bool) (WatchReloadOutcome, error) {
+		loaded, err := LoadState(f.statePath)
+		if err != nil {
+			t.Fatalf("LoadState inside ReloadWatch failed: %v", err)
+		}
+		sawActiveOnDisk = loaded.Firewall.Active
+		if !fwActive {
+			t.Fatalf("expected fwActive=true passed to ReloadWatch")
+		}
+		return origReload(cfg, wanIPs, wanVerified, fwActive)
+	}
+
+	rep, err := Reconcile(ReconcileOptions{
+		Module:    ModuleAll,
+		StatePath: f.statePath,
+		Now:       func() time.Time { return f.now },
+	}, deps)
+	if err != nil || !rep.OK {
+		t.Fatalf("ModuleAll reconcile failed: err=%v rep=%+v", err, rep)
+	}
+	if !sawActiveOnDisk {
+		t.Fatal("expected state.json Firewall.Active == true before ReloadWatch ran")
+	}
+	if f.watchCalls != 1 {
+		t.Fatalf("expected 1 ReloadWatch call, got %d", f.watchCalls)
+	}
+}
+
+func TestModuleFirewallFlushesStateAndReloadsWatchOnActiveTransition(t *testing.T) {
+	f := newFakeEnv(t)
+	var observedDiskStates []bool
+	var observedFWActiveArgs []bool
+
+	wrapDeps := func() ReconcileDeps {
+		deps := f.deps()
+		origReload := deps.ReloadWatch
+		deps.ReloadWatch = func(cfg config.Config, wanIPs []string, wanVerified bool, fwActive bool) (WatchReloadOutcome, error) {
+			loaded, err := LoadState(f.statePath)
+			if err != nil {
+				t.Fatalf("LoadState inside ReloadWatch failed: %v", err)
+			}
+			observedDiskStates = append(observedDiskStates, loaded.Firewall.Active)
+			observedFWActiveArgs = append(observedFWActiveArgs, fwActive)
+			return origReload(cfg, wanIPs, wanVerified, fwActive)
+		}
+		return deps
+	}
+
+	runFW := func() ReconcileReport {
+		f.now = f.now.Add(time.Second)
+		rep, err := Reconcile(ReconcileOptions{
+			Module:    ModuleFirewall,
+			StatePath: f.statePath,
+			Now:       func() time.Time { return f.now },
+		}, wrapDeps())
+		if err != nil || !rep.OK {
+			t.Fatalf("ModuleFirewall reconcile failed: err=%v rep=%+v", err, rep)
+		}
+		return rep
+	}
+
+	// 1. false -> true flushes state.json and calls ReloadWatch with fwActive=true.
+	rep := runFW()
+	if !rep.State.Firewall.Active {
+		t.Fatal("expected Firewall.Active=true after enabling")
+	}
+	if !slices.Equal(observedDiskStates, []bool{true}) || !slices.Equal(observedFWActiveArgs, []bool{true}) {
+		t.Fatalf("false->true transition: disk=%v args=%v, want [true] [true]", observedDiskStates, observedFWActiveArgs)
+	}
+
+	// 2. true -> true (unrelated blocklist change) must NOT invoke ReloadWatch.
+	f.resetCounts()
+	f.cfg.Blocklist = append(f.cfg.Blocklist, "203.0.113.99/32")
+	f.cfgVer = "v2"
+	rep = runFW()
+	if f.fwCalls != 1 || f.watchCalls != 0 {
+		t.Fatalf("true->true expected fw=1 watch=0, got fw=%d watch=%d", f.fwCalls, f.watchCalls)
+	}
+
+	// 3. true -> false flushes state.json and calls ReloadWatch with fwActive=false.
+	f.resetCounts()
+	f.cfg.Enabled = false
+	f.cfgVer = "v3"
+	rep = runFW()
+	if rep.State.Firewall.Active {
+		t.Fatal("expected Firewall.Active=false after disabling")
+	}
+	if f.stopCalls != 1 || f.watchCalls != 1 {
+		t.Fatalf("true->false expected stop=1 watch=1, got stop=%d watch=%d", f.stopCalls, f.watchCalls)
+	}
+	if !slices.Equal(observedDiskStates, []bool{true, false}) || !slices.Equal(observedFWActiveArgs, []bool{true, false}) {
+		t.Fatalf("true->false transition: disk=%v args=%v, want [true false] [true false]", observedDiskStates, observedFWActiveArgs)
+	}
+}

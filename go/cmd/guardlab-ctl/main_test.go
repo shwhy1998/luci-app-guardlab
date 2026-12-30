@@ -1141,3 +1141,37 @@ func TestReloadWatchPendingStartGraceful(t *testing.T) {
 		t.Fatalf("off mode should succeed even when strict: out=%+v err=%v", offOut, err)
 	}
 }
+
+func TestRetryUntil(t *testing.T) {
+	attempts := 0
+	err := retryUntil(200*time.Millisecond, 5*time.Millisecond, func() error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("not ready")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retryUntil expected nil after 2 failures, got %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("retryUntil attempts = %d, want 3", attempts)
+	}
+
+	errFirst := errors.New("first failure")
+	errLast := errors.New("last failure")
+	failCount := 0
+	err = retryUntil(25*time.Millisecond, 5*time.Millisecond, func() error {
+		failCount++
+		if failCount == 1 {
+			return errFirst
+		}
+		return errLast
+	})
+	if failCount < 2 {
+		t.Fatalf("expected multiple attempts before timeout, got %d", failCount)
+	}
+	if !errors.Is(err, errLast) {
+		t.Fatalf("retryUntil expected last error %v, got %v", errLast, err)
+	}
+}

@@ -155,6 +155,11 @@ func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, erro
 		}
 	}
 
+	flushState := func() error {
+		st.UpdatedAt = nowStr
+		return SaveState(statePath, st)
+	}
+
 	// Step 4: Execute requested domains in strict non-nested lock order.
 	switch module {
 	case ModuleAll:
@@ -162,6 +167,13 @@ func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, erro
 		record(nginxRes)
 		fwRes := reconcileFirewall(&cfg, &cfgVer, &st, deps, opts.Force, false, nowStr)
 		record(fwRes)
+		if fwRes.Changed {
+			if err := flushState(); err != nil {
+				report.OK = false
+				report.State = st
+				return report, err
+			}
+		}
 		watchRes := reconcileWatch(&cfg, &st, deps, opts.Force, nowStr)
 		record(watchRes)
 		cronRes := reconcileCron(&cfg, &st, deps, opts.Force, nowStr)
@@ -176,8 +188,18 @@ func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, erro
 		}
 
 	case ModuleFirewall:
+		prevFWActive := st.Firewall.Active
 		fwRes := reconcileFirewall(&cfg, &cfgVer, &st, deps, opts.Force, false, nowStr)
 		record(fwRes)
+		if st.Firewall.Active != prevFWActive {
+			if err := flushState(); err != nil {
+				report.OK = false
+				report.State = st
+				return report, err
+			}
+			watchRes := reconcileWatch(&cfg, &st, deps, false, nowStr)
+			record(watchRes)
+		}
 
 	case ModuleWatch:
 		watchRes := reconcileWatch(&cfg, &st, deps, opts.Force, nowStr)
@@ -190,6 +212,13 @@ func Reconcile(opts ReconcileOptions, deps ReconcileDeps) (ReconcileReport, erro
 	case ModuleWAN:
 		fwRes := reconcileFirewall(&cfg, &cfgVer, &st, deps, false, true, nowStr)
 		record(fwRes)
+		if fwRes.Changed {
+			if err := flushState(); err != nil {
+				report.OK = false
+				report.State = st
+				return report, err
+			}
+		}
 		watchRes := reconcileWatch(&cfg, &st, deps, true, nowStr)
 		record(watchRes)
 	}
