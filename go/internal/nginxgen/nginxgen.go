@@ -880,6 +880,10 @@ func renderGuardLabConf(sites []validatedSite, groups []ListenerGroup, extraProb
 		if g.TLS {
 			b.WriteString("    access_log off;\n")
 			b.WriteString("    ssl_reject_handshake on;\n")
+			b.WriteString("    error_page 400 497 = @gl_drop;\n")
+			b.WriteString("    location @gl_drop {\n")
+			b.WriteString("        return 444;\n")
+			b.WriteString("    }\n")
 		} else {
 			b.WriteString("    set $gl_site_id \"__fallback__\";\n")
 			b.WriteString("    set $gl_site_probe 0;\n")
@@ -921,6 +925,11 @@ func renderGuardLabConf(sites []validatedSite, groups []ListenerGroup, extraProb
 			b.WriteString("    http2 on;\n")
 			if s.cfg.ForceHTTPS {
 				renderHTTPSRedirect(&b, s.cfg)
+			} else {
+				b.WriteString("    error_page 497 = @gl_drop;\n")
+				b.WriteString("    location @gl_drop {\n")
+				b.WriteString("        return 444;\n")
+				b.WriteString("    }\n")
 			}
 			if s.cfg.HSTS {
 				b.WriteString("    add_header Strict-Transport-Security \"max-age=31536000\" always;\n")

@@ -447,6 +447,12 @@ func TestPortIsolationAndSiteConflicts(t *testing.T) {
 		if got := strings.Count(res.Conf, "ssl_reject_handshake on;"); got != 2 {
 			t.Errorf("expected 2 ssl_reject_handshake blocks, got %d", got)
 		}
+		if got := strings.Count(res.Conf, "error_page 400 497 = @gl_drop;"); got != 2 {
+			t.Errorf("expected 2 TLS default_server 400/497 drop directives, got %d:\n%s", got, res.Conf)
+		}
+		if got := strings.Count(res.Conf, "location @gl_drop {\n        return 444;\n    }"); got != 2 {
+			t.Errorf("expected 2 @gl_drop return 444 locations, got %d:\n%s", got, res.Conf)
+		}
 	})
 
 	t.Run("shared_http_fallback_emits_site_id_and_probe_zero", func(t *testing.T) {
@@ -675,8 +681,12 @@ func TestForceHTTPSRedirect(t *testing.T) {
 		t.Error("expected default HTTPS port to be omitted")
 	}
 	site.ForceHTTPS = false
-	if strings.Contains(render(), "@gl_https") {
+	confNoRedirect := render()
+	if strings.Contains(confNoRedirect, "@gl_https") {
 		t.Error("redirect present with force_https disabled")
+	}
+	if !strings.Contains(confNoRedirect, "error_page 497 = @gl_drop;") || !strings.Contains(confNoRedirect, "location @gl_drop {\n        return 444;\n    }") {
+		t.Errorf("expected 497 -> @gl_drop (444) when force_https disabled:\n%s", confNoRedirect)
 	}
 }
 
