@@ -435,7 +435,7 @@ return baseclass.extend({
 				limit_mode: true,
 				linkage_mode: true
 			};
-			this.addedSection = id;
+			this.map.addedSection = id;
 			return this.renderMoreOptionsModal(id);
 		};
 
@@ -472,7 +472,7 @@ return baseclass.extend({
 							uci.set('guardlab', newId, k, val);
 					});
 					uci.set('guardlab', newId, 'enabled', '0');
-					self.addedSection = null;
+					self.map.addedSection = null;
 					return map.render().then(function() {
 						renderBanner();
 						ui.addNotification(null, E('p', {},

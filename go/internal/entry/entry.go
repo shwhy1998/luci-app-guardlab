@@ -171,6 +171,13 @@ func defaultValidateCert(certPath, keyPath string) error {
 			Message: fmt.Sprintf("certificate expired on %s", info.NotAfter),
 		}
 	}
+	if info.NotYetValid {
+		return &EntryError{
+			Code:    "CERT_NOT_YET_VALID",
+			Field:   "cert_path",
+			Message: fmt.Sprintf("certificate is not valid before %s", info.NotBefore),
+		}
+	}
 	return nil
 }
 

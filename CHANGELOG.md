@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.1 (2026-12-30)
+
+### 修复
+- `init.d/guardlab` 的 `procd` `watch` 实例补充 `procd_set_param file "$CTL_BIN"`，确保 APK 升级执行 `reload` 时自动切换至新二进制，同时不影响防火墙规则且在普通配置重载时不误重启。
+- 修复「反向代理」新增站点弹窗取消时未设置 `this.map.addedSection`（及复制站点清理 `self.map.addedSection`）导致残留无效空站点配置段的问题。
+- 加固 MMDB 与证书解析边界：防止畸形 MMDB 触发 `node_count` / `dataStart` 的 `uint32` 溢出与超大容器预分配，限制证书/私钥必须为不超过 1 MiB 的常规文件（兼容 ACME 软链），并在 `entry.defaultValidateCert` 补齐 `CERT_NOT_YET_VALID` 校验。
+
 ## v2.0.0 (2026-12-30)
 
 ### 新增

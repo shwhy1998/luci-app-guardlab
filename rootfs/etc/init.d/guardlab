@@ -27,6 +27,7 @@ sync_watch_instance() {
 	if [ "$mode" != "off" ] && [ -x "$CTL_BIN" ]; then
 		procd_open_instance watch
 		procd_set_param command "$CTL_BIN" watch
+		procd_set_param file "$CTL_BIN"
 		procd_set_param env TZ="$(resolve_tz)"
 		procd_set_param respawn
 		procd_set_param stderr 1

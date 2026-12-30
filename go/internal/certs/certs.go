@@ -21,7 +21,8 @@ const (
 	StatusKeyMismatch  = "key_mismatch"
 	StatusUnreadable   = "unreadable"
 
-	expiringSoonWindowDays = 14
+	expiringSoonWindowDays       = 14
+	maxCertFileBytes       int64 = 1 << 20
 )
 
 // CertInfo describes public X.509 metadata for an ACME certificate/key pair.
@@ -341,6 +342,12 @@ func checkRegularFile(p, label string) error {
 	}
 	if st.IsDir() {
 		return fmt.Errorf("%s path is a directory", label)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s path is not a regular file", label)
+	}
+	if st.Size() > maxCertFileBytes {
+		return fmt.Errorf("%s file exceeds maximum size (%d bytes)", label, maxCertFileBytes)
 	}
 	return nil
 }
