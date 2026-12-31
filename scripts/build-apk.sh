@@ -2,7 +2,7 @@
 set -eu
 
 PKG_NAME="luci-app-guardlab"
-PKG_VERSION="${PKG_VERSION:-2.0.5}"
+PKG_VERSION="${PKG_VERSION:-2.0.6}"
 PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_ARCH="${PKG_ARCH:-x86_64}"
 PKG_DESC="OpenWrt 25.12 dual-layer WAN firewall and Nginx reverse-proxy guard"
