@@ -448,14 +448,14 @@ func TestRetireOnlyKnownRemovedGeoSets(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, afterFlush, ok := strings.Cut(out, "flush chain inet guardlab geo_policy\n")
-	want := "destroy set inet guardlab gr_old_1_v4\ndestroy set inet guardlab gr_old_1_v6\n"
-	if !ok || !strings.Contains(afterFlush, want) || strings.Count(out, "destroy ") != 2 || strings.Contains(out, "delete ") {
-		t.Fatalf("expected only the retired pair destroyed after chain flush:\n%s", out)
+	want := "destroy set inet guardlab gr_old_1_v4\ndestroy set inet guardlab gr_old_1_v4_alt\ndestroy set inet guardlab gr_old_1_v6\ndestroy set inet guardlab gr_old_1_v6_alt\n"
+	if !ok || !strings.Contains(afterFlush, want) || strings.Count(out, "destroy ") != 4 || strings.Contains(out, "delete ") {
+		t.Fatalf("expected only the retired pair (and shadow slots) destroyed after chain flush:\n%s", out)
 	}
 	in.GeoRules = nil
 	out, err = RenderAtomicUpdate(in, opts)
-	if err != nil || strings.Count(out, "destroy set ") != 4 || strings.Contains(out, "jump geo_policy") {
-		t.Fatalf("removing the final rule should retire both pairs, err=%v", err)
+	if err != nil || strings.Count(out, "destroy set ") != 8 || strings.Contains(out, "jump geo_policy") {
+		t.Fatalf("removing the final rule should retire both pairs (and shadow slots), err=%v", err)
 	}
 	opts.ExistingTable = false
 	out, err = RenderAtomicUpdate(in, opts)
@@ -752,6 +752,250 @@ func TestDynamicEntryJSONMetadata(t *testing.T) {
 	for _, omit := range []string{`"source"`, `"reason"`, `"site"`, `"port"`} {
 		if strings.Contains(ps, omit) {
 			t.Errorf("JSON should omit empty %s: %s", omit, ps)
+		}
+	}
+}
+
+func TestParseTerseActiveSets(t *testing.T) {
+	terse := `table inet guardlab {
+	set feed_v4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+	}
+
+	set feed_v4_alt {
+		type ipv4_addr
+		flags interval
+		auto-merge
+	}
+
+	set feed_v6_alt {
+		type ipv6_addr
+		flags interval
+		auto-merge
+	}
+
+	set gr_geo_12345678_v4_alt {
+		type ipv4_addr
+		flags interval
+		auto-merge
+	}
+
+	set dyn_ban_v4 {
+		type ipv4_addr
+		flags dynamic,timeout
+	}
+
+	chain wan_inbound {
+		ip saddr @feed_v4_alt counter name "cnt_feed_v4" drop
+		ip6 saddr @feed_v6_alt counter name "cnt_feed_v6" drop
+		tcp dport { 8443 } ip saddr != @gr_geo_12345678_v4_alt counter name "cnt_geo_v4" drop
+	}
+}`
+	active, existing := ParseTerseActiveSets(terse)
+	if !existing["feed_v4"] || !existing["feed_v4_alt"] || !existing["feed_v6_alt"] || !existing["gr_geo_12345678_v4_alt"] {
+		t.Fatalf("unexpected existing set map: %v", existing)
+	}
+	if active["feed_v4"] != "feed_v4_alt" {
+		t.Fatalf("expected feed_v4 active slot to be feed_v4_alt (referenced by chain), got %q", active["feed_v4"])
+	}
+	if active["feed_v6"] != "feed_v6_alt" {
+		t.Fatalf("expected feed_v6 active slot to be feed_v6_alt, got %q", active["feed_v6"])
+	}
+	if active["gr_geo_12345678_v4"] != "gr_geo_12345678_v4_alt" {
+		t.Fatalf("expected gr_geo_12345678_v4 active slot to be _alt, got %q", active["gr_geo_12345678_v4"])
+	}
+	if _, ok := active["dyn_ban_v4"]; ok {
+		t.Fatalf("dynamic set should not be tracked as static slot: %v", active)
+	}
+}
+
+func TestApplyAtomicStagedShadowSwap(t *testing.T) {
+	v4, v6 := testutil.SyntheticPrefixes(20000, 100)
+	cfg := config.Default()
+	cfg.Enabled = true
+	in := RenderInput{
+		Config:    cfg,
+		WanIfaces: []string{"pppoe-wan"},
+		FeedV4:    v4,
+		FeedV6:    v6,
+	}
+
+	type callRec struct {
+		check  bool
+		script string
+	}
+	var calls []callRec
+	err := ApplyAtomic(in, UpdateOptions{
+		ExistingTable: true,
+	}, func(check bool, script string) error {
+		calls = append(calls, callRec{check: check, script: script})
+		if strings.Contains(script, "delete table") {
+			t.Fatalf("staged swap must never emit delete table")
+		}
+		return nil
+	}, func() (uint64, error) {
+		return 256 * 1024, nil
+	})
+	if err != nil {
+		t.Fatalf("staged swap failed: %v", err)
+	}
+	if len(calls) < 5 {
+		t.Fatalf("expected multiple staged calls + check + commit, got %d calls", len(calls))
+	}
+	commitCheck := calls[len(calls)-2]
+	commitApply := calls[len(calls)-1]
+	if !commitCheck.check || commitApply.check {
+		t.Fatalf("expected final two calls to be [check=true, check=false], got [%v, %v]", commitCheck.check, commitApply.check)
+	}
+	if commitCheck.script != commitApply.script {
+		t.Fatalf("commit check and apply scripts should match")
+	}
+	for _, want := range []string{
+		"ip saddr @feed_v4_alt",
+		"ip6 saddr @feed_v6_alt",
+		"destroy set inet guardlab feed_v4\n",
+		"destroy set inet guardlab feed_v6\n",
+	} {
+		if !strings.Contains(commitApply.script, want) {
+			t.Errorf("commit script missing %q", want)
+		}
+	}
+	if strings.Contains(commitApply.script, "flush set inet guardlab feed_v4") {
+		t.Errorf("commit script must not flush swapped set feed_v4")
+	}
+	altChunks := 0
+	for _, c := range calls[:len(calls)-2] {
+		if c.check {
+			t.Fatalf("staging call should use check=false")
+		}
+		if strings.Contains(c.script, "add element inet guardlab feed_v4_alt") {
+			altChunks++
+		}
+	}
+	if altChunks != 2 {
+		t.Fatalf("expected 2 element chunks for 20,000 prefixes (chunk size %d), got %d", stagingChunkSize, altChunks)
+	}
+
+	// Second round: active slot is now _alt, so next swap must toggle back to primary
+	calls = nil
+	err = ApplyAtomic(in, UpdateOptions{
+		ExistingTable: true,
+		ActiveSetNames: map[string]string{
+			"feed_v4": "feed_v4_alt",
+			"feed_v6": "feed_v6_alt",
+		},
+	}, func(check bool, script string) error {
+		calls = append(calls, callRec{check: check, script: script})
+		return nil
+	}, func() (uint64, error) {
+		return 256 * 1024, nil
+	})
+	if err != nil {
+		t.Fatalf("second staged swap failed: %v", err)
+	}
+	secondCommit := calls[len(calls)-1].script
+	for _, want := range []string{
+		"ip saddr @feed_v4 ",
+		"ip6 saddr @feed_v6 ",
+		"destroy set inet guardlab feed_v4_alt\n",
+		"destroy set inet guardlab feed_v6_alt\n",
+	} {
+		if !strings.Contains(secondCommit, want) {
+			t.Errorf("second commit script missing %q", want)
+		}
+	}
+}
+
+func TestApplyAtomicStagedSwapCleanupOnError(t *testing.T) {
+	v4, _ := testutil.SyntheticPrefixes(17000, 0)
+	in := RenderInput{
+		Config:    config.Default(),
+		WanIfaces: []string{"pppoe-wan"},
+		FeedV4:    v4,
+	}
+
+	var cleanupScripts []string
+	err := ApplyAtomic(in, UpdateOptions{ExistingTable: true}, func(check bool, script string) error {
+		if check {
+			return errors.New("simulated check failure")
+		}
+		if strings.Contains(script, "destroy set inet guardlab feed_v4_alt") {
+			cleanupScripts = append(cleanupScripts, script)
+		}
+		return nil
+	}, func() (uint64, error) {
+		return 256 * 1024, nil
+	})
+	if err == nil {
+		t.Fatalf("expected error on simulated check failure")
+	}
+	if len(cleanupScripts) == 0 {
+		t.Fatalf("expected staged shadow set feed_v4_alt to be destroyed on check failure")
+	}
+}
+
+func TestApplyAtomicFreshTableChunked(t *testing.T) {
+	v4, _ := testutil.SyntheticPrefixes(17000, 0)
+	in := RenderInput{
+		Config:    config.Default(),
+		WanIfaces: []string{"pppoe-wan"},
+		FeedV4:    v4,
+	}
+
+	var sawCheck, sawPopulate bool
+	err := ApplyAtomic(in, UpdateOptions{ExistingTable: false}, func(check bool, script string) error {
+		if strings.Contains(script, "delete table") {
+			t.Fatalf("fresh table chunked apply must never emit delete table")
+		}
+		if check {
+			sawCheck = true
+		}
+		if strings.Contains(script, "add element inet guardlab feed_v4 ") {
+			sawPopulate = true
+		}
+		return nil
+	}, func() (uint64, error) {
+		return 256 * 1024, nil
+	})
+	if err != nil {
+		t.Fatalf("fresh table chunked apply failed: %v", err)
+	}
+	if !sawCheck || !sawPopulate {
+		t.Fatalf("expected both chunked populate (%v) and commit check (%v)", sawPopulate, sawCheck)
+	}
+}
+
+func TestRenderAtomicUpdatePreservesAltSlotAndRetiresBothSlots(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+	script, err := RenderAtomicUpdate(RenderInput{
+		Config:    cfg,
+		WanIfaces: []string{"pppoe-wan"},
+		FeedV4:    []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
+	}, UpdateOptions{
+		ExistingTable: true,
+		ActiveSetNames: map[string]string{
+			"feed_v4": "feed_v4_alt",
+		},
+		PreviousSetHashes: map[string]string{
+			"gr_geo_deadbeef_v4": "oldhash",
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderAtomicUpdate failed: %v", err)
+	}
+	for _, want := range []string{
+		"set feed_v4_alt {",
+		"flush set inet guardlab feed_v4_alt",
+		"add element inet guardlab feed_v4_alt {\n\t203.0.113.0/24\n}",
+		"ip saddr @feed_v4_alt",
+		"destroy set inet guardlab gr_geo_deadbeef_v4\n",
+		"destroy set inet guardlab gr_geo_deadbeef_v4_alt\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q", want)
 		}
 	}
 }

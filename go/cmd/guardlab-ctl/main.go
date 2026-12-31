@@ -605,6 +605,22 @@ func hasGuardlabTable() bool {
 	return err == nil && active
 }
 
+func readActiveStaticSets() (map[string]string, map[string]bool, error) {
+	cmd := exec.Command("nft", "-t", "list", "table", "inet", "guardlab")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = strings.TrimSpace(stdout.String())
+		}
+		return nil, nil, fmt.Errorf("nft -t list table inet guardlab failed: %s", msgOrErr(errText, err))
+	}
+	active, existing := nft.ParseTerseActiveSets(stdout.String())
+	return active, existing, nil
+}
+
 func listSetEntries(setName, family string) ([]nft.DynamicEntry, error) {
 	cmd := exec.Command("nft", "-j", "list", "set", "inet", "guardlab", setName)
 	var stdout, stderr bytes.Buffer
