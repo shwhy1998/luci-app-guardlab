@@ -121,6 +121,9 @@ type Options struct {
 	UCIPath       string
 	NginxSockPath string
 	WatchSockPath string
+	// OnSocketsReady runs once per Run after datagram processing starts and
+	// before IPC is served. It must honor cancellation. Errors are nonfatal.
+	OnSocketsReady func(context.Context) error
 	// AcquireBanLock serializes final validation and BanFunc with firewall
 	// mutations (including unban). It must return an unlock function.
 	AcquireBanLock func() func()
@@ -1165,6 +1168,9 @@ func (e *Engine) gc(now time.Time) {
 // runs the async ban worker, processes syslog datagrams and JSON-line IPC requests,
 // runs periodic GC, and removes both socket files on exit.
 func (e *Engine) Run(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	if err := ensureSocketDir(e.opts.NginxSockPath); err != nil {
 		return err
 	}
@@ -1213,7 +1219,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.startedAt = e.now().UTC().Format(time.RFC3339)
 	e.mu.Unlock()
 
-	e.running.Store(true)
 	defer func() {
 		e.running.Store(false)
 		_ = os.Remove(e.opts.WatchSockPath)
@@ -1241,6 +1246,19 @@ func (e *Engine) Run(ctx context.Context) error {
 		defer wg.Done()
 		e.serveNginxDatagrams(ctx, nginxConn)
 	}()
+
+	// Let the sender reconnect to the new datagram socket before reporting
+	// readiness. Never include external command output in the warning.
+	if ready := e.opts.OnSocketsReady; ready != nil && ctx.Err() == nil {
+		if err := ready(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "guardlab: warning: nginx sender refresh failed, watch will continue")
+		}
+	}
+	if ctx.Err() != nil {
+		wg.Wait()
+		return nil
+	}
+	e.running.Store(true)
 
 	wg.Add(1)
 	go func() {

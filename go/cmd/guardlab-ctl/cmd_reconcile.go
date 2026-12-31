@@ -800,11 +800,16 @@ func cmdWatch() {
 		return fwActive, wanIPs, verified
 	}
 
+	var onReady func(context.Context) error
+	if cfg.Linkage.Mode != "off" {
+		onReady = refreshWatchNginx
+	}
 	eng := watch.NewEngine(cfg, watch.Options{
-		UCIPath:       uciPath,
-		NginxSockPath: nginxSockPath(),
-		WatchSockPath: watchSockPath(),
-		LoadState:     loadWatchState,
+		UCIPath:        uciPath,
+		NginxSockPath:  nginxSockPath(),
+		WatchSockPath:  watchSockPath(),
+		LoadState:      loadWatchState,
+		OnSocketsReady: onReady,
 		AcquireBanLock: func() func() {
 			return acquireNamedLock(runDir, firewallLockName)
 		},
