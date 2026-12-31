@@ -142,7 +142,7 @@ func TestRenderAtomicUpdateDeclaresAllChainsWhenAntiScanDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderAtomicUpdate failed: %v", err)
 	}
-	for _, ch := range []string{"raw_prerouting", "wan_raw", "input", "forward", "wan_inbound", "drop_scan_v4", "drop_scan_v6"} {
+	for _, ch := range []string{"raw_prerouting", "wan_raw", "input", "forward", "wan_inbound", "scan_ports", "drop_scan_v4", "drop_scan_v6"} {
 		if !strings.Contains(out, "chain "+ch+" {") {
 			t.Errorf("expected chain %s declaration even when AntiScanEnabled=false", ch)
 		}
@@ -150,8 +150,49 @@ func TestRenderAtomicUpdateDeclaresAllChainsWhenAntiScanDisabled(t *testing.T) {
 			t.Errorf("expected flush chain %s even when AntiScanEnabled=false", ch)
 		}
 	}
-	if strings.Contains(out, "add @scan_meter_v4") {
-		t.Errorf("unexpected scan_meter rule when AntiScanEnabled=false")
+	for _, marker := range []string{"jump scan_ports", "add rule inet guardlab scan_ports ", "@scan_meter_", "@scan_seen_", "jump drop_scan_"} {
+		if strings.Contains(out, marker) {
+			t.Errorf("unexpected %q when AntiScanEnabled=false", marker)
+		}
+	}
+}
+
+func TestScanPortsDeduplicatesBeforeSharedSourceMeter(t *testing.T) {
+	cfg := config.Default()
+	cfg.AntiScanEnabled = true
+	cfg.AntiScanWindow, cfg.AntiScanThreshold, cfg.AntiScanBanSec = 7, 12, 1800
+	out, err := RenderAtomicUpdate(RenderInput{Config: cfg, WanIfaces: []string{"eth0"}},
+		UpdateOptions{TableName: "probe", Hookless: true, ExistingTable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chain := range []string{"input", "forward"} {
+		want := "add rule inet probe " + chain + ` iifname "eth0" ct state new jump wan_inbound`
+		if got := extractChainRules(t, out, "probe", chain); got != want {
+			t.Errorf("unexpected entry rule: %s", got)
+		}
+	}
+	inbound := extractChainRules(t, out, "probe", "wan_inbound")
+	const gates = `add rule inet probe wan_inbound tcp flags & (fin|syn|rst|ack) == syn jump scan_ports
+add rule inet probe wan_inbound meta l4proto udp jump scan_ports`
+	if !strings.HasSuffix(inbound, gates) || strings.Count(out, "jump scan_ports") != 2 || strings.Contains(inbound, "@scan_") {
+		t.Fatalf("only initial SYN and UDP may reach scan_ports:\n%s", inbound)
+	}
+	for _, f := range []string{"v4", "v6"} {
+		decl := "set scan_seen_" + f + " {\n\t\ttype ip" + f + "_addr . inet_proto . inet_service\n\t\tflags dynamic,timeout\n\t\tsize 65536\n\t}"
+		if !strings.Contains(out, decl) || strings.Contains(out, "flush set inet probe scan_seen_"+f) {
+			t.Errorf("expected bounded, preserved scan_seen_%s", f)
+		}
+	}
+	// An insertion failure (e.g. a full seen set) must not skip the meter.
+	const want = `add rule inet probe scan_ports ip saddr . meta l4proto . th dport @scan_seen_v4 return
+add rule inet probe scan_ports ip6 saddr . meta l4proto . th dport @scan_seen_v6 return
+add rule inet probe scan_ports meta nfproto ipv4 add @scan_seen_v4 { ip saddr . meta l4proto . th dport timeout 7s }
+add rule inet probe scan_ports meta nfproto ipv6 add @scan_seen_v6 { ip6 saddr . meta l4proto . th dport timeout 7s }
+add rule inet probe scan_ports meta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout 60s limit rate over 103/minute burst 12 packets } add @dynamic_v4 { ip saddr timeout 1800s } jump drop_scan_v4
+add rule inet probe scan_ports meta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout 60s limit rate over 103/minute burst 12 packets } add @dynamic_v6 { ip6 saddr timeout 1800s } jump drop_scan_v6`
+	if got := extractChainRules(t, out, "probe", "scan_ports"); got != want || strings.Count(out, "@scan_meter_") != 2 {
+		t.Errorf("unexpected scan rules:\n%s", got)
 	}
 }
 
@@ -271,8 +312,9 @@ func TestRenderAtomicUpdatePolicyOrderAndNginxBan(t *testing.T) {
 		"@nginx_ban_v4",
 		"tcp dport { 8443, 9443 } return",
 		"udp dport { 500, 4500 } return",
-		"@dynamic_v4",
-		"@scan_meter_v4",
+		"wan_inbound ip saddr @dynamic_v4 counter name cnt_dynamic_v4 drop",
+		"wan_inbound ip6 saddr @dynamic_v6 counter name cnt_dynamic_v6 drop",
+		"jump scan_ports",
 	}
 	prev := -1
 	for _, m := range inboundMarkers {

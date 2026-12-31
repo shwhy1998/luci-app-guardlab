@@ -233,6 +233,12 @@ func FirewallTargetHash(cfg config.Config, wanIfaces []string, appliedAutoPorts 
 		AutoExemptNginx   bool               `json:"auto_exempt_nginx"`
 		AppliedAutoPorts  []string           `json:"applied_auto_ports"`
 		DataVersion       string             `json:"data_version"`
+		AntiScanVersion   string             `json:"antiscan_version,omitempty"`
+	}
+	// Invalidate packet-counting rules only when anti-scan is rendered.
+	var antiScanVersion string
+	if cfg.Enabled && cfg.AntiScanEnabled {
+		antiScanVersion = "syn-udp-distinct-ports-v1"
 	}
 	return hashJSON(canonical{
 		Enabled:           cfg.Enabled,
@@ -255,6 +261,7 @@ func FirewallTargetHash(cfg config.Config, wanIfaces []string, appliedAutoPorts 
 		AutoExemptNginx:   cfg.AutoExemptNginx,
 		AppliedAutoPorts:  canonicalUniqueStrings(appliedAutoPorts),
 		DataVersion:       dataVersion,
+		AntiScanVersion:   antiScanVersion,
 	})
 }
 

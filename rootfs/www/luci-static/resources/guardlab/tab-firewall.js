@@ -616,19 +616,19 @@ return baseclass.extend({
 
 		// 4) antiscan
 		o = s.taboption('antiscan', form.Flag, 'antiscan_enabled', '启用防扫描',
-			'同一外网 IP 短时间内频繁试探非豁免端口时，自动临时封禁。');
+			'仅统计外网入站新连接中未豁免的 TCP 初始 SYN 和 UDP 包，ESP 不计入。超限后临时封禁来源 IP。');
 		o.default = '1';
 		o.rmempty = false;
 
 		o = s.taboption('antiscan', form.Value, 'antiscan_threshold', '触发次数',
-			'在下方统计周期内的新建连接上限。');
+			'同一来源 IP 的 TCP 和 UDP 共享突发上限。额度随时间恢复，周期内的累计次数可超过此值。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(3,1000)';
 		o.default = '15';
 
 		o = s.taboption('antiscan', form.Value, 'antiscan_window', '统计周期（秒）',
-			'与触发次数配合控制拦截灵敏度。');
+			'同一来源 IP 在此期间重复访问同一协议的同一目的端口只计一次。TCP 和 UDP 端口号相同也分开计数。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.datatype = 'range(1,300)';
@@ -642,14 +642,14 @@ return baseclass.extend({
 		o.default = '3600';
 
 		o = s.taboption('antiscan', form.Flag, 'auto_exempt_nginx', '自动豁免反代端口',
-			'开启后，对外开放的反代站点端口会自动跳过防扫描，避免正常访问被误封；威胁情报、黑名单与联动封禁仍生效。');
+			'已生效的对外反代 TCP 端口自动跳过防扫描。已有封禁不会因此解除，威胁情报、黑名单与联动封禁仍生效。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.default = '1';
 		o.rmempty = false;
 
 		o = s.taboption('antiscan', form.DynamicList, 'exempt_ports', '手动豁免端口',
-			'格式为 tcp|udp|both/<端口或范围>（如 udp/500、both/51798）。仅跳过防扫描，不影响威胁情报、黑名单与联动封禁。');
+			'格式为 tcp|udp|both/<端口或范围>（如 udp/500、both/51798）。仅跳过防扫描，不会自动解除已有封禁，也不影响威胁情报、黑名单与联动封禁。');
 		o.depends('antiscan_enabled', '1');
 		o.retain = true;
 		o.placeholder = 'udp/500';
