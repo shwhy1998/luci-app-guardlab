@@ -6,15 +6,124 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"guardlab/internal/config"
 )
+
+func TestRunOnSocketsReady(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			dgram, ipc := filepath.Join(dir, "n"), filepath.Join(dir, "w")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			cfg := config.Default()
+			eng := NewEngine(cfg, Options{
+				NginxSockPath: dgram, WatchSockPath: ipc,
+				OnSocketsReady: func(ctx context.Context) error {
+					if calls.Add(1) != 1 {
+						return nil
+					}
+					close(entered)
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-release:
+						if outcome == "failure" {
+							return errors.New("private command output")
+						}
+						return nil
+					}
+				},
+			})
+			done := make(chan error, 1)
+			go func() { done <- eng.Run(ctx) }()
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil || eng.Stats().Running {
+						t.Errorf("unclean shutdown: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Run did not stop on cancellation")
+				}
+				for _, p := range []string{dgram, ipc} {
+					if _, err := os.Stat(p); !os.IsNotExist(err) {
+						t.Errorf("socket %s not cleaned up: %v", p, err)
+					}
+				}
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("startup hook did not run")
+			}
+			for _, p := range []string{dgram, ipc} {
+				info, err := os.Stat(p)
+				if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
+					t.Fatalf("socket %s not ready at hook: %v, %v", p, info, err)
+				}
+			}
+			if outcome == "cancel" {
+				return // Cancel while the hook is still waiting.
+			}
+			sender, err := net.Dial("unixgram", dgram)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sender.Close()
+			if _, err := sender.Write([]byte(`{"ip":"198.51.100.42"}`)); err != nil {
+				t.Fatal(err)
+			}
+			for eng.Stats().Received == 0 && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			if st := eng.Stats(); st.Received != 1 || st.Running {
+				t.Fatalf("expected datagrams before readiness, got %+v", st)
+			}
+			client, err := net.Dial("unix", ipc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if _, err := client.Write([]byte(`{"op":"stats"}` + "\n")); err != nil {
+				t.Fatal(err)
+			}
+			client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if n, err := client.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("IPC answered during hook: n=%d err=%v", n, err)
+			}
+			close(release)
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			reader := json.NewDecoder(client)
+			for _, op := range []string{"stats", "reload"} {
+				if op == "reload" {
+					eng.ReloadSnapshot(cfg, nil, true, true)
+					if _, err := client.Write([]byte(`{"op":"reload"}` + "\n")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var reply struct {
+					OK    bool
+					Stats Stats
+				}
+				if err := reader.Decode(&reply); err != nil || !reply.OK || !reply.Stats.Running || calls.Load() != 1 {
+					t.Fatalf("%s after hook: %+v err=%v calls=%d", op, reply, err, calls.Load())
+				}
+			}
+		})
+	}
+}
 
 func TestRunUnixSockets(t *testing.T) {
 	dir, err := os.MkdirTemp("", "gl-watch-")
