@@ -402,6 +402,8 @@ func writeAtomicDeclarations(b *strings.Builder, in RenderInput, hookless bool) 
 		{name: "nginx_ban_v6", typ: "ipv6_addr"},
 		{name: "scan_meter_v4", typ: "ipv4_addr"},
 		{name: "scan_meter_v6", typ: "ipv6_addr"},
+		{name: "scan_seen_v4", typ: "ipv4_addr . inet_proto . inet_service"},
+		{name: "scan_seen_v6", typ: "ipv6_addr . inet_proto . inet_service"},
 	}
 	for _, ds := range dynamicSetDecls {
 		// Omit set-level timeout because every element specifies explicit per-element
@@ -415,6 +417,7 @@ func writeAtomicDeclarations(b *strings.Builder, in RenderInput, hookless bool) 
 	writeChainDecl(b, "forward", hookless, "type filter hook forward priority filter - 5; policy accept;")
 	writeChainDecl(b, "wan_inbound", hookless, "")
 	writeChainDecl(b, "geo_policy", hookless, "")
+	writeChainDecl(b, "scan_ports", hookless, "")
 	writeChainDecl(b, "drop_scan_v4", hookless, "")
 	writeChainDecl(b, "drop_scan_v6", hookless, "")
 }
@@ -435,6 +438,7 @@ func writeAtomicChainUpdates(b *strings.Builder, tableName string, in RenderInpu
 		"forward",
 		"wan_inbound",
 		"geo_policy",
+		"scan_ports",
 		"drop_scan_v4",
 		"drop_scan_v6",
 	}
@@ -490,19 +494,33 @@ func writeAtomicChainUpdates(b *strings.Builder, tableName string, in RenderInpu
 	writeCommonPolicyRules(b, tableName, "wan_inbound", in, tcpExempt, udpExempt)
 
 	if in.Config.AntiScanEnabled {
-		ratePerMin, burst := computeScanRate(in.Config.AntiScanThreshold, in.Config.AntiScanWindow)
-		meterTimeout := in.Config.AntiScanWindow
-		if meterTimeout < 60 {
-			meterTimeout = 60
+		writeAddRule(b, tableName, "wan_inbound", "tcp flags & (fin|syn|rst|ack) == syn jump scan_ports")
+		writeAddRule(b, tableName, "wan_inbound", "meta l4proto udp jump scan_ports")
+
+		// 5. Count each source/protocol/port once per window. Return on
+		// retries without refreshing the entry or charging the source meter.
+		window := in.Config.AntiScanWindow
+		if window < 1 {
+			window = 10
 		}
-		writeAddRule(b, tableName, "wan_inbound",
+		const keyV4 = "ip saddr . meta l4proto . th dport"
+		const keyV6 = "ip6 saddr . meta l4proto . th dport"
+		writeAddRule(b, tableName, "scan_ports", keyV4+" @scan_seen_v4 return")
+		writeAddRule(b, tableName, "scan_ports", keyV6+" @scan_seen_v6 return")
+		// Keep add in a separate rule so a full set cannot bypass the meter.
+		writeAddRule(b, tableName, "scan_ports", fmt.Sprintf("meta nfproto ipv4 add @scan_seen_v4 { %s timeout %ds }", keyV4, window))
+		writeAddRule(b, tableName, "scan_ports", fmt.Sprintf("meta nfproto ipv6 add @scan_seen_v6 { %s timeout %ds }", keyV6, window))
+
+		ratePerMin, burst := computeScanRate(in.Config.AntiScanThreshold, window)
+		meterTimeout := max(window, 60)
+		writeAddRule(b, tableName, "scan_ports",
 			fmt.Sprintf("meta nfproto ipv4 add @scan_meter_v4 { ip saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v4 { ip saddr timeout %ds } jump drop_scan_v4",
 				meterTimeout, ratePerMin, burst, banTimeout))
-		writeAddRule(b, tableName, "wan_inbound",
+		writeAddRule(b, tableName, "scan_ports",
 			fmt.Sprintf("meta nfproto ipv6 add @scan_meter_v6 { ip6 saddr timeout %ds limit rate over %d/minute burst %d packets } add @dynamic_v6 { ip6 saddr timeout %ds } jump drop_scan_v6",
 				meterTimeout, ratePerMin, burst, banTimeout))
 
-		// 5. drop_scan_v4 & drop_scan_v6
+		// 6. drop_scan_v4 & drop_scan_v6
 		logRate := effectiveLogRate(in.Config.LogRate)
 		if in.Config.LogEnabled {
 			writeAddRule(b, tableName, "drop_scan_v4", fmt.Sprintf("limit rate %s log prefix \"guardlab:scan \"", logRate))
@@ -678,9 +696,6 @@ func mergeTCPExemptPorts(base, extra []string) []string {
 func computeScanRate(threshold, windowSec int) (ratePerMin int, burst int) {
 	if threshold < 3 {
 		threshold = 15
-	}
-	if windowSec < 1 {
-		windowSec = 10
 	}
 	ratePerMin = int(math.Ceil(float64(threshold) * 60.0 / float64(windowSec)))
 	if ratePerMin < 1 {

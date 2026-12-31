@@ -6,7 +6,7 @@
 
 - **WAN 入站防护**：在连接跟踪前由 `raw_prerouting`（`priority raw - 5`）拦截畸形 TCP 标志位扫描及命中黑名单、威胁情报和动态封禁的纯 SYN；再由 `input` / `forward`（`priority filter - 5`）对 WAN 新建入站连接执行防护策略，不干扰局域网出站流量。
 - **威胁情报与离线 GeoIP**：默认订阅 LittleJake 全量聚合（V4+V6）与 Spamhaus DROPv6，支持自定义 HTTP(S) 订阅与每日定时同步；内置纯 Go MMDB 解析器读取 `GeoLite2-Country.mmdb` 提供中文地区识别；支持全局与按端口（`geo_rule`）双模式地区过滤。下载或校验失败时保留原有可用缓存。
-- **防扫描与端口豁免**：对未豁免的 WAN 新建入站流量按源 IP 限速并写入动态封禁集合。支持手动配置协议/端口豁免（如 `udp/500`、`udp/4500`、`both/51798`），以及自动豁免已确认生效的非局域网反向代理 TCP 端口（豁免仅跳过防扫描阶段，不绕过黑名单/情报/联动封禁）。
+- **防扫描与端口豁免**：仅统计 WAN 入站中未豁免且处于新建状态（`ct state new`）的 TCP 初始 SYN 和 UDP 包，ESP 不计入。同一源 IP 在统计周期内重复访问同一协议的同一目的端口只计一次，TCP 和 UDP 同号端口分开计数。每个源 IP 的两种协议共用一个令牌桶，超限后临时封禁。“触发次数”是突发上限，额度随时间恢复，并非滑动窗口内的固定次数上限。支持手动配置协议/端口豁免（如 `udp/500`、`udp/4500`、`both/51798`），以及自动豁免已确认生效的非局域网反向代理 TCP 端口（豁免仅跳过防扫描，不会自动解除已有封禁，黑名单、威胁情报和联动封禁仍生效）。
 - **DDNS 直连反向代理**：单文件原子管理 `/etc/nginx/conf.d/guardlab.conf`，支持 HTTP/HTTPS 与 WebSocket、多域名/通配符、ACME 证书只读发现与配对校验、TLS 1.2/1.3 与 HTTP/2、未知 SNI 拒绝握手、命名 `@gl_https` 497→307 跳转（校验已配域名，保留路径编码、查询参数与端口）、三态访问范围（仅局域网 / 仅白名单 / 公开访问）、站点级限流与敏感路径探测拦截。统一按直连策略处理转发头（`X-Real-IP` / `X-Forwarded-For` 写 `$remote_addr`，`Host` / `X-Forwarded-Host` 写 `$http_host`，`X-Forwarded-Proto` 写 `$scheme`，`X-Forwarded-Port` 写 `$server_port`，清除客户端自带 `Forwarded`）。
 - **实时联动封禁（可选）**：仅在联动开启时由 `procd` 托管单个 `guardlab-ctl watch` 进程（关闭时 0 常驻进程），通过 Unix socket 接收受限脱敏事件，支持敏感路径探测快封与异常状态码突发封禁。硬编码最高优先豁免回环、RFC1918/ULA、链路本地、永久白名单与路由器动态 WAN 公网 IP（防内网 DDNS 回流误封）。
 - **受控 LuCI 管理入口**：通过原生 `/etc/config/nginx` 的 `_lan` 与 `_redirect2ssl` 管理监听地址、IPv6、HTTP/HTTPS、局域网限制与跳转（与反代站点端口双向隔离）。变更采用 90 秒设备端限时确认机制，超时、取消或未确认中断时自动恢复旧入口并核验。

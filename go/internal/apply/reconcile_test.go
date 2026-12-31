@@ -448,6 +448,36 @@ func TestFirewallHashPreservesGeoRulePriority(t *testing.T) {
 	}
 }
 
+func TestFirewallAntiScanRenderUpgrade(t *testing.T) {
+	f := newFakeEnv(t)
+	f.cfg = config.Config{Enabled: true, AntiScanThreshold: 20, AntiScanWindow: 10, AntiScanBanSec: 600}
+	// Captured with the packet-counting renderer for the same inputs.
+	const oldDisabled = "a2f7f6bfbc2daeecaf9ab1d617165933e2213487cf90066a4aefa1001e56885a"
+	const oldEnabled = "ce960fc0b0d2ef66d1b6f701d356af9406cb1c9fde415b771b00a3eab255f622"
+	if FirewallTargetHash(f.cfg, f.wanIfaces, nil, f.dataVer) != oldDisabled {
+		t.Fatal("disabled anti-scan should preserve the previous hash")
+	}
+	f.cfg.AntiScanEnabled = true
+	want := FirewallTargetHash(f.cfg, f.wanIfaces, nil, f.dataVer)
+	st := NewRuntimeState()
+	st.Firewall = FirewallState{Active: true, AppliedHash: oldEnabled, TargetHash: oldEnabled, WanIfaces: f.wanIfaces}
+	if err := SaveState(f.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	opts := ReconcileOptions{Module: ModuleFirewall}
+	f.fwErr = errors.New("reload failed")
+	if rep := f.run(t, opts); rep.OK || rep.State.Firewall.AppliedHash != oldEnabled || f.fwCalls != 1 {
+		t.Fatalf("failed upgrade must preserve the previous hash: %+v", rep)
+	}
+	f.fwErr = nil
+	if rep := f.run(t, opts); !rep.OK || rep.State.Firewall.AppliedHash != want || f.fwCalls != 2 {
+		t.Fatalf("retry did not apply the upgraded rules: %+v", rep)
+	}
+	if rep := f.run(t, opts); !rep.OK || !resultFor(t, rep, ModuleFirewall).Skipped || f.fwCalls != 2 {
+		t.Fatalf("unchanged rules should be skipped after upgrade: %+v", rep)
+	}
+}
+
 func TestNginxRedirectRenderUpgrade(t *testing.T) {
 	// Hashes captured with the previous renderer for the same config and certs.
 	const oldRedirectHash = "56d714464af57d21ac15f65c0d1555ce65d66eb4843ee71a0f0108cef8b87a9c"
