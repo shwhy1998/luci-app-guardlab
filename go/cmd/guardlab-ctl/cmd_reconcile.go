@@ -475,10 +475,16 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 		curHashes[v6Set] = nft.SetHash(r.V6)
 	}
 	skipFlush := make(map[string]bool)
-	if existingTable && prevSetHashes != nil {
-		for name, h := range curHashes {
-			if prevSetHashes[name] == h {
-				skipFlush[name] = true
+	var activeSetNames map[string]string
+	if existingTable {
+		if active, existing, err := readActiveStaticSets(); err == nil {
+			activeSetNames = active
+			if prevSetHashes != nil {
+				for name, h := range curHashes {
+					if prevSetHashes[name] == h && existing[nft.ActiveSetName(name, activeSetNames)] {
+						skipFlush[name] = true
+					}
+				}
 			}
 		}
 	}
@@ -503,6 +509,7 @@ func applyFirewallDomain(cfg config.Config, wanIfaces []string, autoExemptPorts 
 		SkipFlushSets:     skipFlush,
 		PreviousSetHashes: prevSetHashes,
 		ExistingTable:     existingTable,
+		ActiveSetNames:    activeSetNames,
 	}, runNFT, nil); err != nil {
 		return apply.FirewallApplyOutcome{}, err
 	}
